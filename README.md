@@ -106,6 +106,18 @@ Per-organization settings (parser engine, Anthropic API key / Claude model, mini
 
 Every page reads through the SQLite cache; the Speedhive API is only contacted during syncs. Expensive per-org analysis is computed once per data version and shared across requests — which is why the Docker image runs a single gunicorn worker with threads.
 
+## Deployment (speedhive.cosmoslab.dev)
+
+The public instance runs on bodhi as the Portainer stack `speedhive-tools-ui` (environment 8),
+from `portainer-stack.yml`, not `docker-compose.yml` (that one is the generic quickstart above).
+A push to `main` runs the tests (`tests.yml`); when they pass, the `deploy` job on bodhi's
+self-hosted runner checks the checkout is a clean `origin/main` and runs `just deploy-local`:
+`~/projects/apps/shared/ops/portainer-deploy.sh` builds `speedhive-tools-ui:local` (keeping the
+running image as `:previous`), redeploys the stack through the Portainer API, and rolls back unless
+the healthcheck (`/login`) passes within 90 s. Secrets stay in the gitignored `.env`, mounted
+read-only and loaded at start, never in Portainer. The GHCR image
+(`ghcr.io/cosmoslab58/speedhive-tools-ui`, `docker-build-push.yml`) is still published for others.
+
 ## Data directory
 
 ```

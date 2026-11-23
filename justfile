@@ -27,11 +27,15 @@ run:
 deploy:
     ssh bodhi.lab 'cd ~/projects/speedhive-tools-ui && just deploy-local'
 
-# Rebuild + restart the compose stack. Run on bodhi (CI calls this).
+# Build speedhive-tools-ui:local and redeploy the Portainer stack (portainer-stack.yml), rolling
+# back to :previous unless healthy in 90 s. Run on bodhi (CI's deploy job calls this).
 deploy-local:
-    docker compose up -d --build
+    ~/projects/apps/shared/ops/portainer-deploy.sh speedhive-tools-ui {{justfile_directory()}}/portainer-stack.yml speedhive-tools-ui {{justfile_directory()}} {{justfile_directory()}}/Dockerfile speedhive-tools-ui
 
-# Drop build cache and dangling images (CI calls this after deploying)
+logs:
+    docker logs -f --tail=50 speedhive-tools-ui
+
+# Drop build cache and dangling images
 prune:
     docker builder prune -f
     docker image prune -f

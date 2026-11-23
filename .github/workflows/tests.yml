@@ -5,6 +5,8 @@ on:
     branches: [ main ]
   pull_request:
     branches: [ main ]
+  # Manual re-run of tests + deploy, for a push that never produced a run.
+  workflow_dispatch:
 
 jobs:
   test:
@@ -30,3 +32,29 @@ jobs:
 
       - name: Run tests
         run: just test
+
+  # bodhi only (speedhive.cosmoslab.dev): a passing push or manual run on main redeploys the
+  # Portainer stack `speedhive-tools-ui` from the host checkout. A pull request never reaches
+  # the self-hosted runner.
+  deploy:
+    needs: [test]
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'cosmoslab58/speedhive-tools-ui'
+    runs-on: self-hosted
+    concurrency:
+      group: deploy-speedhive-tools-ui
+      cancel-in-progress: false
+    steps:
+      - name: Deploy only main as pushed
+        # The host checkout is what gets built: refuse another branch, a checkout that is not
+        # origin/main, or uncommitted changes (.env and data/ are gitignored).
+        run: |
+          cd /home/nathan/projects/speedhive-tools-ui
+          git pull --ff-only
+          git submodule update --init --recursive
+          test "$(git rev-parse --abbrev-ref HEAD)" = main || { echo "not on main"; exit 1; }
+          git fetch -q origin main
+          test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" || { echo "checkout is not origin/main"; exit 1; }
+          if [ -n "$(git status --porcelain)" ]; then git status --short; echo "uncommitted or untracked files on bodhi"; exit 1; fi
+
+      - name: Build and redeploy the Portainer stack (rolls back unless healthy)
+        run: just --justfile /home/nathan/projects/speedhive-tools-ui/justfile deploy-local
