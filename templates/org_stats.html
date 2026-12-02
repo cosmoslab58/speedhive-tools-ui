@@ -136,7 +136,7 @@
                 <div class="d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-2 mb-3">
                     <div>
                         <h3 class="h5 fw-bold mb-0">All Drivers</h3>
-                        <span class="text-muted small">Click a column to sort, or a driver's name for their full report. Consistency applies to the session filters above; starts, wins, and podiums count races only.</span>
+                        <span class="text-muted small">Click a column to sort, or a driver's name for their full report. Consistency applies to the session filters above; starts, wins, and podiums count races only. Win % and Podium % rank drivers with {{ min_starts_for_rates }}+ starts.</span>
                     </div>
                     <input type="text" id="driver-table-search" class="form-control form-control-custom py-1 px-2" style="max-width: 260px;" placeholder="Search drivers..." aria-label="Search drivers">
                 </div>
@@ -163,7 +163,7 @@
                     <div class="text-muted small mt-1"><i class="fa-solid fa-circle-notch fa-spin me-1 text-info"></i>Stats are updating in the background &mdash; this page may briefly show older numbers.</div>
                 {% elif freshness and freshness.variant_stale %}
                     <div class="d-flex flex-wrap align-items-center gap-2 mt-2">
-                        <span class="small text-warning"><i class="fa-solid fa-triangle-exclamation me-1"></i>Data has been synced since this view was calculated.</span>
+                        <span class="small text-warning"><i class="fa-solid fa-triangle-exclamation me-1"></i>{% if freshness.payload_outdated %}Driver totals need a recalculation.{% else %}Data has been synced since this view was calculated.{% endif %}</span>
                         <form action="/org/{{ org.id }}/stats/generate" method="post" class="d-inline" id="update-view-form">
 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                             {% for st in session_types %}
@@ -212,12 +212,27 @@
             const DRIVER_ROWS = {{ directory_rows | tojson }};
             const DRIVER_LINK_QS = '?{% for st in session_types %}session_types={{ st }}&{% endfor %}ignore_outliers={{ '1' if ignore_outliers else '0' }}';
 
+            const MIN_STARTS_FOR_RATES = {{ min_starts_for_rates }};
+            const RATE_KEYS = ['win_pct', 'podium_pct'];
+
             let sortKey = 'starts';
             let sortDir = 'desc';
             let searchTerm = '';
 
+            // Win/podium rates of drivers with too few starts aren't ranked:
+            // treated like a missing value so they sort last
+            function sortValue(r) {
+                if (RATE_KEYS.includes(sortKey) && r.starts < MIN_STARTS_FOR_RATES) return null;
+                return r[sortKey];
+            }
+
+            function driverLink(name) {
+                // Keep "/" in names as a path separator the route accepts
+                return '/org/{{ org.id }}/stats/driver/' + name.split('/').map(encodeURIComponent).join('/') + DRIVER_LINK_QS;
+            }
+
             function compareRows(a, b) {
-                let av = a[sortKey], bv = b[sortKey];
+                let av = sortValue(a), bv = sortValue(b);
                 // Nulls (no consistency score) always sort last
                 if (av === null || av === undefined) return 1;
                 if (bv === null || bv === undefined) return -1;
@@ -250,14 +265,14 @@
                 const displayRanks = [];
                 for (let i = 0; i < rows.length; i++) {
                     const curr = rows[i];
-                    const currVal = curr[sortKey];
+                    const currVal = sortValue(curr);
                     if (currVal === null || currVal === undefined) {
                         displayRanks.push('&mdash;');
                         continue;
                     }
                     if (i > 0) {
                         const prev = rows[i - 1];
-                        const prevVal = prev[sortKey];
+                        const prevVal = sortValue(prev);
                         if (prevVal === null || prevVal === undefined) {
                             currentRank = i + 1;
                         } else if (currVal !== prevVal) {
@@ -268,7 +283,7 @@
                 }
 
                 const html = rows.map((r, i) => {
-                    const link = '/org/{{ org.id }}/stats/driver/' + encodeURIComponent(r.name) + DRIVER_LINK_QS;
+                    const link = driverLink(r.name);
                     const cv = r.cv_pct !== null && r.cv_pct !== undefined
                         ? r.cv_pct.toFixed(2) + '%' + rankSub(r.cv_rank, {{ consistency_total }})
                         : '<span class="text-muted">&mdash;</span>';

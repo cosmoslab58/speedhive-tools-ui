@@ -20,7 +20,7 @@ from speedhive.utils.lap_analysis import (
     dedupe_session_ids,
 )
 
-_MAX_BUNDLES = 6
+_MAX_BUNDLES = 2
 _lock = threading.Lock()
 _cache: "OrderedDict[tuple, tuple]" = OrderedDict()
 
@@ -78,3 +78,67 @@ def get_org_analysis(storage, org_id, ignore_outliers):
         while len(_cache) > _MAX_BUNDLES:
             _cache.popitem(last=False)
         return bundle
+
+
+_memo_lock = threading.Lock()
+
+
+def bundle_memo(bundle, name, compute):
+    """Compute something derived from a bundle once and keep it on the
+    bundle, so it is dropped with the bundle when the data changes. For
+    derived values only (never mutate the bundle's own contents)."""
+    memo = bundle.setdefault("_memo", {})
+    with _memo_lock:
+        if name not in memo:
+            memo[name] = compute()
+        return memo[name]
+
+
+# Lap Records page: scanning every session's announcements costs ~1.7s for a
+# big org, and the answer only changes when data is synced or stats are
+# recalculated, so results are kept per filter set until either happens.
+_MAX_LAP_RECORD_ENTRIES = 32
+_lap_records_lock = threading.Lock()
+_lap_records_cache: "OrderedDict[tuple, tuple]" = OrderedDict()
+
+
+def _lap_records_stamp(storage, org_id):
+    with storage.connect() as conn:
+        stats_row = conn.execute(
+            "SELECT COALESCE(MAX(calculated_at), '') FROM org_stats WHERE org_id = ?",
+            (org_id,),
+        ).fetchone()
+        ann_row = conn.execute(
+            "SELECT COUNT(*), COALESCE(MAX(saved_at), '') FROM session_announcements WHERE org_id = ?",
+            (org_id,),
+        ).fetchone()
+    return (tuple(stats_row), tuple(ann_row))
+
+
+def cached_lap_records(storage, org_id, filters, compute, cache_if=None):
+    """Return compute() for (org_id, filters), reusing the last answer until
+    stats are recalculated or new announcements are synced."""
+    key = (int(org_id), tuple(filters))
+    stamp = _lap_records_stamp(storage, org_id)
+    with _lap_records_lock:
+        hit = _lap_records_cache.get(key)
+        if hit is not None and hit[0] == stamp:
+            _lap_records_cache.move_to_end(key)
+            return hit[1]
+    value = compute()
+    if cache_if is not None and not cache_if(value):
+        return value
+    with _lap_records_lock:
+        _lap_records_cache[key] = (stamp, value)
+        while len(_lap_records_cache) > _MAX_LAP_RECORD_ENTRIES:
+            _lap_records_cache.popitem(last=False)
+    return value
+
+
+def clear_lap_records_cache(org_id=None):
+    with _lap_records_lock:
+        if org_id is None:
+            _lap_records_cache.clear()
+            return
+        for key in [k for k in _lap_records_cache if k[0] == int(org_id)]:
+            del _lap_records_cache[key]

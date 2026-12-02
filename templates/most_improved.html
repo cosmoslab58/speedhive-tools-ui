@@ -147,7 +147,7 @@
             {% elif freshness and freshness.variant_stale %}
                 <div class="col-12">
                     <div class="d-flex flex-wrap align-items-center gap-2">
-                        <span class="small text-warning"><i class="fa-solid fa-triangle-exclamation me-1"></i>Data has been synced since this view was calculated.</span>
+                        <span class="small text-warning"><i class="fa-solid fa-triangle-exclamation me-1"></i>{% if freshness.payload_outdated %}This view needs a recalculation.{% else %}Data has been synced since this view was calculated.{% endif %}</span>
                         <form action="/org/{{ org.id }}/stats/most-improved/generate" method="post" class="d-inline" id="update-view-form">
 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                             {% for st in session_types %}

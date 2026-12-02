@@ -9,7 +9,7 @@ from speedhive.utils.lap_analysis import (
     safe_int,
 )
 
-from app import client
+from app import client, storage
 from app.db import (
     get_org_view,
     list_stored_orgs,
@@ -20,6 +20,7 @@ from app.db import (
     read_results_from_store,
     scan_track_records_from_synced_store,
 )
+from app.driver_stats import format_lap
 from app.tasks import MAX_ORG_EVENTS
 from app.utils import (
     extract_event_datetime,
@@ -219,12 +220,20 @@ def lap_records(org_id):
 
     if ready:
         try:
-            records, events_scanned_count, records_error, _ = scan_track_records_from_synced_store(
-                org_id=org_id_int,
-                classification=classification,
-                start_date=start_date,
-                end_date=end_date,
-                limit_events=limit_events,
+            from app.analysis_cache import cached_lap_records
+
+            records, events_scanned_count, records_error, _ = cached_lap_records(
+                storage,
+                org_id_int,
+                (classification, start_date, end_date, limit_events),
+                lambda: scan_track_records_from_synced_store(
+                    org_id=org_id_int,
+                    classification=classification,
+                    start_date=start_date,
+                    end_date=end_date,
+                    limit_events=limit_events,
+                ),
+                cache_if=lambda result: not result[2],
             )
             if driver_filter and records:
                 norm_filter = normalize_search_text(driver_filter)
@@ -232,6 +241,11 @@ def lap_records(org_id):
                     r for r in records
                     if norm_filter in normalize_search_text(r.get("driver") or "")
                 ]
+            # New dicts: the cached records are shared between requests
+            records = [
+                {**r, "lap_time": format_lap(r["lap_time_seconds"]) if r.get("lap_time_seconds") else r.get("lap_time")}
+                for r in records
+            ]
         except Exception as exc:
             records_error = str(exc)
 
