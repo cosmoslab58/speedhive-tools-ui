@@ -969,3 +969,246 @@ def test_upload_zip_that_expands_past_cap_is_refused(client, monkeypatch):
     )
     assert resp.status_code == 302
     assert "over+the+limit" in resp.headers["Location"]
+
+
+# ---------------------------------------------------------------------------
+# Stats pages: one source for every driver number (seeded org)
+
+STATS_ORG = 626262
+
+
+def _lap_rows(position, times, pit_laps=()):
+    return [
+        {"position": position, "lapNumber": n, "lapTime": t, "inPit": n in pit_laps}
+        for n, t in enumerate(times, start=1)
+    ]
+
+
+def _seed_stats_org():
+    """Two races with laps, one race with results only, one qualifying.
+
+    Joe Riera (also entered once as "Joe Jiera") has a timing glitch lap;
+    "Pat Smith/ Lee Jones" is a co-driver pair with a "/" in the name.
+    Session ids are chosen so string order and number order disagree.
+    """
+    import app as app_module
+
+    storage = app_module.storage
+    org = STATS_ORG
+    sessions = {
+        7001: {"id": 7001, "name": "Race 1", "type": "race", "startTime": "2024-05-01T10:00:00Z"},
+        10002: {"id": 10002, "name": "Race 2", "type": "race", "startTime": "2024-06-01T10:00:00Z"},
+        7003: {"id": 7003, "name": "Race 3", "type": "race", "startTime": "2024-07-01T10:00:00Z"},
+        7004: {"id": 7004, "name": "Qualifying 1", "type": "qualify", "startTime": "2024-07-02T10:00:00Z"},
+    }
+    results = {
+        7001: [
+            {"position": 1, "name": "Pat Smith/ Lee Jones", "status": "Normal", "positionInClass": 1, "resultClass": "SM", "bestTime": "01:20.500"},
+            {"position": 2, "name": "Joe Riera", "status": "Normal", "positionInClass": 2, "resultClass": "SM", "bestTime": "08.042"},
+        ],
+        10002: [
+            {"position": 1, "name": "Joe Jiera", "status": "Normal", "positionInClass": 1, "resultClass": "SM"},
+            {"position": 2, "name": "Pat Smith/ Lee Jones", "status": "Normal", "positionInClass": 2, "resultClass": "SM"},
+        ],
+        7003: [
+            {"position": 1, "name": "Joe Riera", "status": "Normal", "positionInClass": 1, "resultClass": "SM"},
+        ],
+        7004: [
+            {"position": 1, "name": "Joe Riera", "status": "Normal", "positionInClass": 1, "resultClass": "SM"},
+        ],
+    }
+    laps = {
+        7001: _lap_rows(1, ["01:35.000", "01:20.500", "01:20.700", "01:20.600", "02:00.000", "01:20.900"], pit_laps=(5,))
+        + _lap_rows(2, ["01:36.000", "01:21.000", "08.042", "01:21.200", "01:21.100", "01:21.300"]),
+        10002: _lap_rows(1, ["01:37.000", "01:20.800", "01:21.000", "01:20.900", "01:21.100"])
+        + _lap_rows(2, ["01:35.000", "01:21.500", "01:21.600", "01:21.700", "01:21.800"]),
+        7004: _lap_rows(1, ["01:40.000", "07.500", "01:20.200", "01:20.300", "01:20.400"]),
+    }
+    with storage.connect() as conn:
+        for sid, payload in sessions.items():
+            storage.save_session(sid, 9000, org, payload, saved_at="2026-01-01T00:00:00Z", conn=conn)
+            storage.save_results(sid, 9000, org, results[sid], saved_at="2026-01-01T00:00:00Z", conn=conn)
+            if sid in laps:
+                storage.save_laps(sid, 9000, org, laps[sid], saved_at="2026-01-01T00:00:00Z", conn=conn)
+        conn.commit()
+
+
+@pytest.fixture
+def stats_org(client):
+    from app import app
+    from app.routes.stats import _recalc_consistency_stats, _recalc_driver_totals
+
+    _seed_stats_org()
+    with app.app_context():
+        _recalc_consistency_stats(STATS_ORG, ["race"], True)
+        _recalc_driver_totals(STATS_ORG)
+    return STATS_ORG
+
+
+def _page_text(resp):
+    import re
+
+    html = resp.get_data(as_text=True)
+    html = re.sub(r"<script.*?</script>", " ", html, flags=re.S)
+    html = re.sub(r"<style.*?</style>", " ", html, flags=re.S)
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", html))
+
+
+def _drivers_table_rows(client, org):
+    import re
+
+    html = client.get(f"/org/{org}/stats").get_data(as_text=True)
+    return json.loads(re.search(r"const DRIVER_ROWS = (\[.*?\]);\n", html, flags=re.S).group(1))
+
+
+def test_driver_name_with_slash_opens_report(client, stats_org):
+    resp = client.get(f"/org/{stats_org}/stats/driver/Pat%20Smith/%20Lee%20Jones")
+    assert resp.status_code == 200
+    assert "Pat Smith/ Lee Jones" in resp.get_data(as_text=True)
+    # The Drivers table builds links segment by segment so "/" survives
+    html = client.get(f"/org/{stats_org}/stats").get_data(as_text=True)
+    assert "name.split('/').map(encodeURIComponent).join('/')" in html
+
+
+def test_report_wins_table_and_wins_page_agree(client, stats_org):
+    import re
+
+    rows = {r["name"]: r for r in _drivers_table_rows(client, stats_org)}
+    assert len(rows) == 2  # Joe Riera and Joe Jiera are one person
+    joe = rows["Joe Riera"]
+    # 3 race starts (one without lap data), 2 wins; qualifying not counted
+    assert (joe["starts"], joe["wins"], joe["podiums"]) == (3, 2, 3)
+
+    text = _page_text(client.get(f"/org/{stats_org}/stats/driver/Joe%20Jiera"))
+    m = re.search(r"Starts P(\d+) (\d+) starts.*?Wins P(\d+) (\d+) wins.*?Podiums P(\d+) (\d+) podiums", text)
+    assert m, text[:2000]
+    assert [int(x) for x in m.groups()] == [
+        joe["starts_rank"], joe["starts"], joe["wins_rank"], joe["wins"], joe["podiums_rank"], joe["podiums"],
+    ]
+
+    wins_html = client.get(f"/org/{stats_org}/stats/wins-podiums").get_data(as_text=True)
+    m = re.search(r">Joe Riera</a></td>\s*<td>(\d+)</td>\s*<td>(\d+)</td>", wins_html)
+    assert m and (int(m.group(1)), int(m.group(2))) == (3, 2)
+
+
+def test_report_starts_do_not_drop_when_more_session_types_selected(client, stats_org):
+    import re
+
+    def starts(qs):
+        text = _page_text(client.get(f"/org/{stats_org}/stats/driver/Joe%20Riera{qs}"))
+        return int(re.search(r"Starts \S+ (\d+) starts", text).group(1))
+
+    assert starts("") == 3
+    assert starts("?session_types=race&session_types=qualifying") == 3
+    assert starts("?session_types=race&session_types=qualifying&session_types=practice") == 3
+
+
+def test_report_best_lap_ignores_glitch_and_shows_class_rank(client, stats_org):
+    text = _page_text(client.get(f"/org/{stats_org}/stats/driver/Joe%20Riera"))
+    assert "Best Lap (Track All-Time) 1:20.800" in text
+    assert "0:08.042" in text  # still listed as a lap, struck out
+    assert "Best Lap 0:08.042" not in text  # but never shown as the best
+    # SM rank from resultClass: Pat 1:20.500 is P1, Joe P2 of 2
+    assert "1:20.800 (P2 of 2)" in text
+
+    # With qualifying selected, the qualifying glitch (7.5s) isn't the best either
+    text = _page_text(client.get(f"/org/{stats_org}/stats/driver/Joe%20Riera?session_types=race&session_types=qualifying"))
+    assert "Best Lap (Track All-Time) 1:20.200" in text
+
+
+def test_report_uses_real_lap_numbers_and_newest_session_first(client, stats_org):
+    text = _page_text(client.get(f"/org/{stats_org}/stats/driver/Joe%20Riera"))
+    assert "Lap 1 (Start) 1:36.000 Lap 2 1:21.000 Lap 3 (Outlier) 0:08.042 Lap 4 1:21.200" in text
+    # Session 10002 sorts above 7001 (numbers, not strings)
+    assert text.index("Race 2") < text.index("Race 1")
+    assert "First third" in text and "last third" in text
+
+
+def test_lap_times_page_matches_driver_report(client, stats_org):
+    text = _page_text(client.get("/session/7001/driver/pos:2/laps"))
+    # outliers left out by default, lap 1 never counts, same as the report
+    assert "Laps Counted 4 of 6" in text
+    assert "Best Lap 1:21.000" in text
+    assert "#3 (Outlier)" in text
+    report = _page_text(client.get(f"/org/{stats_org}/stats/driver/Joe%20Riera"))
+    assert "Laps 4 Best Lap 1:21.000" in report
+
+    text = _page_text(client.get("/session/7001/driver/pos:2/laps?ignore_outliers=0"))
+    assert "Laps Counted 5 of 6" in text
+    assert "Best Lap 1:21.000" in text
+
+
+def test_drivers_table_rate_sort_needs_min_starts(client, stats_org):
+    html = client.get(f"/org/{stats_org}/stats").get_data(as_text=True)
+    assert "const MIN_STARTS_FOR_RATES = 3;" in html
+    assert "3+ starts" in html
+
+
+def test_stats_pages_do_not_recompute_on_get(client, stats_org, monkeypatch):
+    import app as app_module
+    from app.routes import stats as stats_module
+
+    def boom(*a, **k):
+        raise AssertionError("a GET must not recompute stats")
+
+    monkeypatch.setattr(stats_module, "_recalc_driver_totals", boom)
+    monkeypatch.setattr(stats_module, "build_driver_directory", boom)
+
+    storage = app_module.storage
+    # Old-format payloads (no version field) are shown with a prompt
+    stats_module._store_org_stats_payload(stats_org, "wins_podiums", {"most_wins": [], "most_podiums": []})
+    stats_module._store_org_stats_payload(stats_org, "most_improved_race:ignore_outliers", {"most_improved": [], "most_declined": []})
+    stats_module._store_org_stats_payload(stats_org, "driver_directory", {"drivers": [], "total_drivers": 0})
+
+    for url in (
+        f"/org/{stats_org}/stats/wins-podiums",
+        f"/org/{stats_org}/stats/most-improved",
+        f"/org/{stats_org}/stats",
+    ):
+        resp = client.get(url)
+        assert resp.status_code == 200
+        assert b"recalculation" in resp.data, url
+
+    resp = client.get(f"/org/{stats_org}/stats/driver/Joe%20Riera")
+    assert resp.status_code == 200
+    assert b"Ranks need a stats recalculation" in resp.data
+    with storage.connect() as conn:
+        row = conn.execute(
+            "SELECT payload FROM org_stats WHERE org_id = ? AND session_type = 'wins_podiums'", (stats_org,)
+        ).fetchone()
+    assert json.loads(row["payload"]) == {"most_wins": [], "most_podiums": []}
+
+
+def test_analysis_cache_keeps_two_bundles():
+    from app import analysis_cache
+
+    assert analysis_cache._MAX_BUNDLES == 2
+
+
+def test_lap_records_cached_until_stats_recalculated():
+    import app as app_module
+    from app.analysis_cache import cached_lap_records
+    from app.routes.stats import _store_org_stats_payload
+
+    calls = []
+
+    def compute():
+        calls.append(1)
+        return ([], 0, None, {})
+
+    def failing():
+        calls.append(1)
+        return ([], 0, "boom", {})
+
+    org = 717171
+    storage = app_module.storage
+    cached_lap_records(storage, org, ("", None, None, None), compute)
+    cached_lap_records(storage, org, ("", None, None, None), compute)
+    assert len(calls) == 1
+    _store_org_stats_payload(org, "race:ignore_outliers", {})
+    cached_lap_records(storage, org, ("", None, None, None), compute)
+    assert len(calls) == 2
+    # errors are never cached
+    cached_lap_records(storage, org, ("x",), failing, cache_if=lambda r: not r[2])
+    cached_lap_records(storage, org, ("x",), failing, cache_if=lambda r: not r[2])
+    assert len(calls) == 4

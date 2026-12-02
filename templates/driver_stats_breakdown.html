@@ -1,6 +1,6 @@
 {% extends 'base.html' %}
 
-{% block title %}Driver Breakdown | {{ driver_name }}{% endblock %}
+{% block title %}Driver Breakdown | {{ display_name or driver_name }}{% endblock %}
 
 {% block content %}
 <style>
@@ -115,7 +115,7 @@
             <!-- Identity -->
             <div>
                 <span class="text-brand small fw-bold text-uppercase">Driver Profile</span>
-                <h2 class="h3 fw-bold mb-0 text-white">{{ driver_name }}</h2>
+                <h2 class="h3 fw-bold mb-0 text-white">{{ display_name or driver_name }}</h2>
                 {% if aliases|length > 1 %}
                     <p class="small text-muted mt-1 mb-0">
                         <span class="fw-semibold text-secondary me-1">Matched aliases:</span>
@@ -127,6 +127,9 @@
             <!-- Ranking -->
             <div class="kpi-section">
                 <span class="kpi-section-label">Ranking</span>
+                {% if directory_missing %}
+                    <p class="small text-warning mb-2"><i class="fa-solid fa-triangle-exclamation me-1"></i>Ranks need a stats recalculation.</p>
+                {% endif %}
                 <div class="row row-cols-2 row-cols-md-4 g-3 text-center">
                     <div class="col">
                         <span class="kpi-label">Starts</span>
@@ -206,31 +209,18 @@
                         <span class="kpi-sub">{{ peak_consistency_sess }}</span>
                     </div>
                     <div class="col">
-                        <span class="kpi-label">Trend {{ trend_timeframe }}</span>
-                        {% if trend_direction == 'improving' %}
-                            <span class="kpi-value text-success d-flex align-items-center justify-content-center gap-1">
-                                <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" fill="currentColor" class="bi bi-arrow-up-right-circle-fill" viewBox="0 0 16 16">
-                                  <path d="M15 8A7 7 0 1 1 1 8a7 7 0 0 1 14 0m-4.5-4.5a.5.5 0 0 0-1 0v4.793L5.354 4.146a.5.5 0 1 0-.708.708l4.147 4.147H4a.5.5 0 0 0 0 1h5.793l-4.147 4.146a.5.5 0 0 0 .708.708L10.5 6.207V11a.5.5 0 0 0 1 0z"/>
-                                </svg>
-                                {{ trend_text.split('by ')[1].split(' ')[0] if 'by ' in trend_text else '' }}
+                        <span class="kpi-label" title="Average CV of the driver's first third of sessions compared with the last third">Trend {{ trend_timeframe }}</span>
+                        {% if trend.direction == 'improving' or trend.direction == 'declining' %}
+                            <span class="kpi-value {% if trend.direction == 'improving' %}text-success{% else %}text-danger{% endif %} d-flex align-items-center justify-content-center gap-1">
+                                {% if trend.direction == 'improving' %}Steadier{% else %}Less steady{% endif %} by {{ '%.2f' % trend.delta }}pp
                             </span>
-                            <span class="kpi-sub">{{ trend_text.split('pp ')[1] if 'pp ' in trend_text else '' }}</span>
-                        {% elif trend_direction == 'declining' %}
-                            <span class="kpi-value text-danger d-flex align-items-center justify-content-center gap-1">
-                                <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" fill="currentColor" class="bi bi-arrow-down-right-circle-fill" viewBox="0 0 16 16">
-                                  <path d="M15 8A7 7 0 1 1 1 8a7 7 0 0 1 14 0m-4.5-4.5a.5.5 0 0 0-1 0v4.793L5.354 4.146a.5.5 0 1 0-.708.708l4.147 4.147H4a.5.5 0 0 0 0 1h5.793l-4.147 4.146a.5.5 0 0 0 .708.708L10.5 6.207V11a.5.5 0 0 0 1 0z"/>
-                                </svg>
-                                {{ trend_text.split('by ')[1].split(' ')[0] if 'by ' in trend_text else '' }}
-                            </span>
-                            <span class="kpi-sub">{{ trend_text.split('pp ')[1] if 'pp ' in trend_text else '' }}</span>
+                            <span class="kpi-sub">First third {{ '%.2f' % trend.first }}% &rarr; last third {{ '%.2f' % trend.last }}%</span>
+                        {% elif trend.direction == 'stable' %}
+                            <span class="kpi-value text-secondary">Stable</span>
+                            <span class="kpi-sub">First third {{ '%.2f' % trend.first }}% &rarr; last third {{ '%.2f' % trend.last }}%</span>
                         {% else %}
-                            <span class="kpi-value text-secondary d-flex align-items-center justify-content-center gap-1">
-                                <svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" fill="currentColor" class="bi bi-dash-circle-fill" viewBox="0 0 16 16">
-                                  <path d="M16 8A8 8 0 1 1 0 8a8 8 0 0 1 16 0M4.5 7.5a.5.5 0 0 0 0 1h7a.5.5 0 0 0 0-1z"/>
-                                </svg>
-                                Stable
-                            </span>
-                            <span class="kpi-sub">{{ trend_text.split('Stable ')[1] if 'Stable ' in trend_text else '' }}</span>
+                            <span class="kpi-value text-secondary">N/A</span>
+                            <span class="kpi-sub">Needs 2+ sessions</span>
                         {% endif %}
                     </div>
                 </div>
@@ -370,10 +360,11 @@
                             <span class="text-muted small fw-semibold d-block mb-2">Lap Times:</span>
                             <div class="row g-2">
                                 {% for lap in session.laps %}
+                                    {% set muted = lap.is_outlier or lap.excluded %}
                                     <div class="col-6 col-sm-4 col-md-3 col-lg-2">
-                                        <div class="p-2 rounded text-center {% if lap.is_outlier %}bg-danger bg-opacity-10 border border-danger border-opacity-25 text-muted{% elif lap.is_best %}bg-brand-soft border border-brand border-opacity-50{% else %}bg-surface border border-secondary border-opacity-10{% endif %}" {% if lap.is_outlier %}title="Outlier ignored from stats"{% endif %}>
-                                            <span class="text-muted d-block" style="font-size: 0.75rem;">Lap {{ lap.number }}{% if lap.is_outlier %}<span class="d-none d-sm-inline"> (Outlier)</span>{% endif %}</span>
-                                            <span class="fw-mono fw-semibold small {% if lap.is_outlier %}text-decoration-line-through text-muted{% elif lap.is_best %}text-brand{% else %}text-white{% endif %}">{{ lap.display }}</span>
+                                        <div class="p-2 rounded text-center {% if muted %}bg-danger bg-opacity-10 border border-danger border-opacity-25 text-muted{% elif lap.is_best %}bg-brand-soft border border-brand border-opacity-50{% else %}bg-surface border border-secondary border-opacity-10{% endif %}" {% if lap.excluded == 'Start' %}title="Lap 1 is left out of stats"{% elif lap.excluded == 'Pit' %}title="Pit laps are left out of stats"{% elif lap.is_outlier %}title="Outlier left out of stats"{% endif %}>
+                                            <span class="text-muted d-block" style="font-size: 0.75rem;">Lap {{ lap.number }}{% if lap.excluded %}<span class="d-none d-sm-inline"> ({{ lap.excluded }})</span>{% elif lap.is_outlier %}<span class="d-none d-sm-inline"> (Outlier)</span>{% endif %}</span>
+                                            <span class="fw-mono fw-semibold small {% if muted %}text-decoration-line-through text-muted{% elif lap.is_best %}text-brand{% else %}text-white{% endif %}">{{ lap.display }}</span>
                                         </div>
                                     </div>
                                 {% endfor %}

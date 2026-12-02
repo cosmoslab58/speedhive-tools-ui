@@ -1,5 +1,5 @@
 import json
-import re
+from collections import defaultdict
 
 from flask import current_app, redirect, render_template, request, url_for
 from speedhive.settings import get_stats_min_laps, read_org_settings
@@ -7,10 +7,29 @@ from speedhive.utils.lap_analysis import first_non_empty
 
 from app import storage
 from app.db import get_org_view, read_events_from_store
+from app.driver_stats import (
+    MIN_STARTS_FOR_RATES,
+    MOST_IMPROVED_VERSION,
+    WINS_PODIUMS_VERSION,
+    build_driver_directory,
+    class_best_lap_rankings,
+    class_key,
+    consistency_trend,
+    directory_is_current,
+    directory_table_rows,
+    find_directory_row,
+    format_lap,
+    format_lap_value,
+    match_consistency_entry,
+    parse_session_key,
+    result_row_class,
+    results_by_position,
+    summarize_lap_rows,
+    wins_podiums_from_directory,
+)
 from app.tasks import DATA_ROOT, TRACK_RECORDS_ROOT
 from app.utils import (
     format_datetime_display,
-    format_seconds,
     iso_utc,
     utc_now,
 )
@@ -132,8 +151,6 @@ def org_stats(org_id):
         )
 
     try:
-        from speedhive.utils.lap_analysis import normalize_name
-
         min_laps = get_stats_min_laps(org_id_int)
 
         total_drivers = len(clustered)
@@ -145,39 +162,14 @@ def org_stats(org_id):
         cv_ranks = {name: idx + 1 for idx, (name, _cv) in enumerate(cv_rank_rows)}
         consistency_total = len(cv_rank_rows)
 
-        # All-drivers directory (race starts/wins/podiums with ranks)
+        # All-drivers directory: one row per person (spellings merged and
+        # ranked once), the same rows the report and Wins & Podiums read
         directory, _directory_calculated_at = _load_driver_directory(org_id_int)
-
-        # Map normalized keys back to the clustered representative name so
-        # table links hit the report's exact-match path and the CV join works
-        norm_to_rep = {}
-        for rep, entry in clustered.items():
-            norm_to_rep.setdefault(normalize_name(rep), rep)
-            for alias in entry.get("aliases", []) or []:
-                norm_to_rep.setdefault(normalize_name(alias), rep)
-
-        directory_rows = []
-        for r in (directory or {}).get("drivers", []):
-            rep = norm_to_rep.get(r["key"])
-            entry = clustered.get(rep) if rep else None
-            cv = entry.get("cv") if entry else None
-            cv_rank = cv_ranks.get(rep) if rep else None
-            directory_rows.append({
-                "key": r["key"],
-                "name": rep or r["name"],
-                "starts": r["starts"],
-                "wins": r["wins"],
-                "podiums": r["podiums"],
-                "win_pct": r["win_pct"],
-                "podium_pct": r["podium_pct"],
-                "starts_rank": r["starts_rank"],
-                "wins_rank": r["wins_rank"],
-                "podiums_rank": r["podiums_rank"],
-                # CV shown only for drivers in the ranked population; others
-                # get a dash in the table
-                "cv_pct": round(cv * 100, 2) if cv is not None and cv_rank is not None else None,
-                "cv_rank": cv_rank,
-            })
+        directory_rows = directory_table_rows(directory, clustered, cv_ranks) if directory else []
+        freshness = stats_freshness(org_id_int, variant_calculated_at=calculated_at)
+        if directory is None:
+            freshness["variant_stale"] = True
+            freshness["payload_outdated"] = True
 
         return render_template(
             "org_stats.html",
@@ -192,6 +184,7 @@ def org_stats(org_id):
             directory_rows=directory_rows,
             directory_total=(directory or {}).get("total_drivers", 0),
             consistency_total=consistency_total,
+            min_starts_for_rates=MIN_STARTS_FOR_RATES,
             min_laps=min_laps,
             active_tab="stats",
             active_stats_tab="overview",
@@ -199,7 +192,7 @@ def org_stats(org_id):
             session_types=session_types_list,
             session_types_str=session_types_str,
             ignore_outliers=ignore_outliers,
-            freshness=stats_freshness(org_id_int, variant_calculated_at=calculated_at),
+            freshness=freshness,
             error=request.args.get("error"),
         )
     except Exception as exc:
@@ -298,27 +291,43 @@ def _touch_org_stats_access(org_id_int, session_types_key):
         current_app.logger.warning(f"Failed to touch org_stats access for {org_id_int}/{session_types_key}: {e}")
 
 
+def _driver_totals(org_id_int):
+    """The org's driver directory, computed once per data version (the name
+    clustering takes ~20s on a big org) and shared by the directory and the
+    Wins & Podiums payloads so they can never disagree."""
+    from speedhive.analyzers.analyze_consistency import load_session_types_from_storage
+
+    from app.analysis_cache import bundle_memo, get_org_analysis
+
+    # bundle results are already deduped, so no laps_payloads needed
+    bundle = get_org_analysis(storage, org_id_int, True)
+
+    def compute():
+        session_map = load_session_types_from_storage(storage, org_id_int)
+        return build_driver_directory(bundle["results_payloads"], session_map)
+
+    return bundle_memo(bundle, "driver_directory", compute)
+
+
+def _recalc_driver_totals(org_id_int):
+    """Store both views of the driver totals from one computation."""
+    directory = _driver_totals(org_id_int)
+    _store_org_stats_payload(org_id_int, DRIVER_DIRECTORY_CACHE_KEY, directory)
+    _store_org_stats_payload(org_id_int, WINS_PODIUMS_CACHE_KEY, wins_podiums_from_directory(directory))
+    return directory
+
+
 def _recalc_driver_directory(org_id_int):
     """Compute and store the all-drivers starts/wins/podiums directory with
     precomputed ranks. Shared by the Drivers page, the driver report's rank
     tiles, and the recalculate-all action."""
-    from speedhive.analyzers.analyze_consistency import load_session_types_from_storage
-    from speedhive.analyzers.analyze_results import compute_driver_directory
-
-    from app.analysis_cache import get_org_analysis
-
-    # bundle results are already deduped, so no laps_payloads needed
-    results_payloads = get_org_analysis(storage, org_id_int, True)["results_payloads"]
-    session_map = load_session_types_from_storage(storage, org_id_int)
-    payload = compute_driver_directory(results_payloads, session_map)
-    _store_org_stats_payload(org_id_int, DRIVER_DIRECTORY_CACHE_KEY, payload)
-    return payload
+    return _recalc_driver_totals(org_id_int)
 
 
-def _load_driver_directory(org_id_int, auto_recalc=True):
-    """Read the cached driver directory, computing it inline once for orgs
-    that predate the cache key (mirrors the wins/podiums auto-backfill).
-    Returns (payload, calculated_at) or (None, None)."""
+def _load_driver_directory(org_id_int):
+    """Read the cached driver directory. Never computes on a page view: an
+    older-format or missing payload returns (None, None) and the page offers
+    a recalculation instead."""
     try:
         with storage.connect() as conn:
             row = conn.execute(
@@ -326,16 +335,12 @@ def _load_driver_directory(org_id_int, auto_recalc=True):
                 (org_id_int, DRIVER_DIRECTORY_CACHE_KEY)
             ).fetchone()
         if row:
-            return json.loads(row["payload"]), row["calculated_at"]
+            payload = json.loads(row["payload"])
+            if directory_is_current(payload):
+                return payload, row["calculated_at"]
     except Exception as e:
         current_app.logger.warning(f"Error loading driver directory for org {org_id_int}: {e}")
-    if not auto_recalc:
-        return None, None
-    try:
-        return _recalc_driver_directory(org_id_int), iso_utc(utc_now())
-    except Exception as e:
-        current_app.logger.warning(f"Driver directory backfill failed for org {org_id_int}: {e}")
-        return None, None
+    return None, None
 
 
 def _parse_iso_ts(val):
@@ -347,6 +352,14 @@ def _parse_iso_ts(val):
         return datetime.fromisoformat(str(val).replace("Z", "+00:00"))
     except Exception:
         return None
+
+
+def _freshness_with_version(org_id_int, calculated_at, payload_outdated):
+    freshness = stats_freshness(org_id_int, variant_calculated_at=calculated_at)
+    if payload_outdated:
+        freshness["variant_stale"] = True
+        freshness["payload_outdated"] = True
+    return freshness
 
 
 def stats_freshness(org_id_int, variant_calculated_at=None):
@@ -460,6 +473,45 @@ def generate_org_stats(org_id):
     return redirect(url_for("org_stats", **redirect_args))
 
 
+def _load_session_lap_rows(session_ids):
+    """Raw lap rows for a handful of sessions, {sid: rows}."""
+    out = {}
+    for sid in session_ids:
+        try:
+            payload = storage.get_laps(int(sid)).payload
+        except Exception:
+            payload = None
+        out[sid] = payload if isinstance(payload, list) else []
+    return out
+
+
+def _driver_rows_in_session(rows, key, sid, pos_map):
+    """The lap rows of one driver entry (session{sid}_pos{p}), picked with
+    the library's own key assignment so they match laps_by_driver."""
+    from speedhive.utils.lap_analysis import _assign_key
+
+    return [r for r in rows if isinstance(r, dict) and _assign_key(r, sid, pos_map) == key]
+
+
+def _session_types_from_args(args):
+    session_types_raw = args.getlist("session_types")
+    if len(session_types_raw) == 1 and "," in session_types_raw[0]:
+        session_types_list = [t.strip() for t in session_types_raw[0].split(",") if t.strip()]
+    elif session_types_raw:
+        session_types_list = [t.strip() for t in session_types_raw if t.strip()]
+    else:
+        session_types_list = []
+
+    if not session_types_list and args.get("session_type"):
+        st = args.get("session_type")
+        session_types_list = ["race", "qualifying", "practice"] if st == "all" else [st]
+
+    session_types_list = [t for t in session_types_list if t in VALID_SESSION_TYPES]
+    if not session_types_list:
+        session_types_list = ["race"]
+    return sorted(session_types_list)
+
+
 def driver_stats_breakdown(org_id, driver_name):
     try:
         org_id_int = int(org_id)
@@ -467,267 +519,234 @@ def driver_stats_breakdown(org_id, driver_name):
         return redirect(url_for("index", error="Invalid organization ID."))
 
     ignore_outliers = request.args.get("ignore_outliers", "1") in ("1", "true", "True")
-
-    session_types_raw = request.args.getlist("session_types")
-    if len(session_types_raw) == 1 and "," in session_types_raw[0]:
-        session_types_list = [t.strip() for t in session_types_raw[0].split(",") if t.strip()]
-    elif session_types_raw:
-        session_types_list = [t.strip() for t in session_types_raw if t.strip()]
-    else:
-        session_types_list = []
-        
-    if not session_types_list and request.args.get("session_type"):
-        st = request.args.get("session_type")
-        if st == "all":
-            session_types_list = ["race", "qualifying", "practice"]
-        else:
-            session_types_list = [st]
-
-    session_types_list = [t for t in session_types_list if t in ("race", "qualifying", "practice")]
-    if not session_types_list:
-        session_types_list = ["race"]
-        
-    session_types_list.sort()
+    session_types_list = _session_types_from_args(request.args)
     session_types_str = ",".join(session_types_list)
     session_types_key = f"{session_types_str}:ignore_outliers" if ignore_outliers else session_types_str
-    
-    min_laps = get_stats_min_laps(org_id_int)
 
+    min_laps = get_stats_min_laps(org_id_int)
     org_view = get_org_view(org_id_int)
 
-    from speedhive.utils.lap_analysis import normalize_classification
-    from speedhive.workflows.track_records import curation as track_records
-    
-    # Load class alias map and curated track records
-    tr_paths = track_records.paths_for_org(TRACK_RECORDS_ROOT, org_id_int)
-    alias_map = track_records.load_json(tr_paths["alias_map"], {"aliases": {}, "always_review": []})
-    curated_fastest = track_records.build_curated_fastest_index(track_records.load_curated(tr_paths))
-
-    aliases = {driver_name}
-    overall_stats = None
-    try:
-        with storage.connect() as conn:
-            row = conn.execute(
-                "SELECT payload FROM org_stats WHERE org_id = ? AND session_type = ?",
-                (org_id_int, session_types_key)
-            ).fetchone()
-            
-        total_drivers_consistency = 0
-        consistency_rank = None
-        
-        if row:
-            clustered = json.loads(row["payload"])
-            if driver_name in clustered:
-                overall_stats = dict(clustered[driver_name])
-                if overall_stats.get("aliases"):
-                    aliases.update(overall_stats["aliases"])
-                mean_v = overall_stats.get("mean")
-                stdev_v = overall_stats.get("stdev")
-                cv_v = overall_stats.get("cv")
-                overall_stats["mean_display"] = format_seconds(mean_v) if mean_v else "N/A"
-                overall_stats["stdev_display"] = f"{stdev_v:.3f}s" if stdev_v else "N/A"
-                overall_stats["cv_display"] = f"{cv_v * 100:.2f}%" if cv_v is not None else "N/A"
-
-            # Compute consistency ranking
-            from speedhive.utils.lap_analysis import normalize_name
-            normalized_aliases = {normalize_name(a) for a in aliases}
-            driver_cvs = _consistency_rank_rows(clustered)
-            total_drivers_consistency = len(driver_cvs)
-            
-            # Find the rank of our driver
-            for idx, (name, _cv) in enumerate(driver_cvs):
-                if name == driver_name or name in aliases or normalize_name(name) in normalized_aliases:
-                    consistency_rank = idx + 1
-                    break
-    except Exception as e:
-        current_app.logger.warning(f"Error loading stats for aliases of driver {driver_name}: {e}")
-
-    has_db_stats = storage.org_has_sessions(org_id_int)
-
-    if not has_db_stats:
+    if not storage.org_has_sessions(org_id_int):
         return redirect(url_for("org_stats", org_id=org_id_int, error="No synced session data available."))
 
     try:
-        from collections import defaultdict
-
         from speedhive.analyzers.analyze_consistency import (
             load_session_types_from_storage,
             matches_session_type,
         )
         from speedhive.utils.lap_analysis import normalize_name
+        from speedhive.workflows.track_records import curation as track_records
 
-        from app.analysis_cache import get_org_analysis
+        from app.analysis_cache import bundle_memo, get_org_analysis
+
+        tr_paths = track_records.paths_for_org(TRACK_RECORDS_ROOT, org_id_int)
+        alias_map = track_records.load_json(tr_paths["alias_map"], {"aliases": {}, "always_review": []})
+        curated_fastest = track_records.build_curated_fastest_index(track_records.load_curated(tr_paths))
+
+        # Who this driver is: their row in the driver directory (the same
+        # rows the Drivers table and the Wins & Podiums page show)
+        directory, _directory_calculated_at = _load_driver_directory(org_id_int)
+        dir_row = find_directory_row(directory, [driver_name])
+
+        clustered = None
+        with storage.connect() as conn:
+            row = conn.execute(
+                "SELECT payload FROM org_stats WHERE org_id = ? AND session_type = ?",
+                (org_id_int, session_types_key),
+            ).fetchone()
+        if row:
+            clustered = json.loads(row["payload"])
+
+        names = [driver_name, *(dir_row["aliases"] if dir_row else [])]
+        cons_rep, cons_entry = match_consistency_entry(clustered, names)
+
+        overall_stats = None
+        consistency_rank = None
+        total_drivers_consistency = 0
+        if clustered:
+            cv_rows = _consistency_rank_rows(clustered)
+            total_drivers_consistency = len(cv_rows)
+            if cons_rep is not None:
+                consistency_rank = next((i + 1 for i, (n, _cv) in enumerate(cv_rows) if n == cons_rep), None)
+        if cons_entry:
+            overall_stats = dict(cons_entry)
+            mean_v = overall_stats.get("mean")
+            stdev_v = overall_stats.get("stdev")
+            cv_v = overall_stats.get("cv")
+            overall_stats["mean_display"] = format_lap(mean_v) if mean_v else "N/A"
+            overall_stats["stdev_display"] = f"{stdev_v:.3f}s" if stdev_v else "N/A"
+            overall_stats["cv_display"] = f"{cv_v * 100:.2f}%" if cv_v is not None else "N/A"
+
+        # The spellings that are this driver. With a directory row that set
+        # is exact, so the class table adds up to the directory's totals.
+        if dir_row:
+            aliases = set(dir_row["aliases"]) | {driver_name}
+        else:
+            aliases = {driver_name, *((cons_entry or {}).get("aliases") or [])}
+        normalized_aliases = {normalize_name(a) for a in aliases}
+
+        def is_driver(name):
+            if not name:
+                return False
+            if dir_row:
+                return name in aliases
+            return name in aliases or normalize_name(name) in normalized_aliases
 
         bundle = get_org_analysis(storage, org_id_int, ignore_outliers)
-        laps_by_driver = bundle["laps_by_driver"]
         enriched = bundle["enriched"]
         results_payloads = bundle["results_payloads"]
         session_map = load_session_types_from_storage(storage, org_id_int)
 
-        driver_sessions = []
-        normalized_aliases = {normalize_name(a) for a in aliases}
-        
-        total_starts = 0
-        total_wins = 0
-        total_podiums = 0
+        # Race starts/wins/podiums per class, straight from results rows
+        # (every start counts, with or without lap data), same rules as the
+        # directory: races only, DNS is not a start, wins need status Normal
+        # (the library's counter re-runs its results-only duplicate check, so
+        # this loop does too, or a twice-synced session would count twice)
+        from speedhive.utils.lap_analysis import dedupe_session_ids
+
+        counted_sids = bundle_memo(bundle, "results_keep_sids", lambda: dedupe_session_ids(results_payloads))
         class_stats = defaultdict(lambda: {"starts": 0, "wins": 0, "podiums": 0, "best_lap": None})
+        counted_starts = counted_wins = counted_podiums = 0
+        for sid, rows in results_payloads.items():
+            if sid not in counted_sids or not isinstance(rows, list):
+                continue
+            session_raw = session_map.get(sid, {})
+            if not matches_session_type(session_raw, "race"):
+                continue
+            for r in rows:
+                if not isinstance(r, dict):
+                    continue
+                r_name = r.get("name") or (r.get("competitor") or {}).get("name")
+                if not is_driver(r_name) or r.get("status") == "DNS":
+                    continue
+                cls = class_key(result_row_class(r, session_raw), alias_map)
+                class_stats[cls]["starts"] += 1
+                counted_starts += 1
+                if r.get("status") != "Normal":
+                    continue
+                try:
+                    pos_in_class = int(r.get("positionInClass"))
+                except (TypeError, ValueError):
+                    continue
+                if pos_in_class == 1:
+                    class_stats[cls]["wins"] += 1
+                    counted_wins += 1
+                if pos_in_class <= 3:
+                    class_stats[cls]["podiums"] += 1
+                    counted_podiums += 1
+
+        if dir_row:
+            total_starts, total_wins, total_podiums = dir_row["starts"], dir_row["wins"], dir_row["podiums"]
+        else:
+            total_starts, total_wins, total_podiums = counted_starts, counted_wins, counted_podiums
+
+        # Sessions with laps for this driver, under the selected types
+        matched_entries = []
+        for key, value in enriched.items():
+            if not is_driver(value.get("name")):
+                continue
+            sid, pos = parse_session_key(key)
+            if sid is None:
+                continue
+            session_raw = session_map.get(sid, {})
+            matched_types = [t for t in session_types_list if matches_session_type(session_raw, t)]
+            if matched_types:
+                matched_entries.append((key, sid, pos, session_raw, matched_types))
+
+        lap_rows_by_sid = _load_session_lap_rows({sid for _k, sid, _p, _r, _t in matched_entries})
+
+        driver_sessions = []
         all_time_best_seconds = None
         all_time_best_session = ""
         all_time_best_date = ""
+        for key, sid, pos, session_raw, matched_types in matched_entries:
+            by_pos = results_by_position(results_payloads.get(sid))
+            driver_result = by_pos.get(pos)
+            if driver_result is None or not is_driver(
+                driver_result.get("name") or (driver_result.get("competitor") or {}).get("name")
+            ):
+                driver_result = next(
+                    (r for r in results_payloads.get(sid, []) if isinstance(r, dict)
+                     and is_driver(r.get("name") or (r.get("competitor") or {}).get("name"))),
+                    driver_result,
+                )
 
-        for key, value in enriched.items():
-            name = value.get("name")
-            if not name:
-                continue
-                
-            if name in aliases or normalize_name(name) in normalized_aliases or normalize_name(name) == normalize_name(driver_name):
-                sess_match = re.match(r"session(\d+)_pos(\d+)", key)
-                if sess_match:
-                    sid = sess_match.group(1)
-                    session_raw = session_map.get(sid, {})
-                    
-                    matched_types = [t for t in session_types_list if matches_session_type(session_raw, t)]
-                    if matched_types:
-                        # Find results for this session
-                        driver_result = None
-                        for r in results_payloads.get(sid, []):
-                            r_name = r.get("name") or (r.get("competitor") or {}).get("name")
-                            if r_name and (r_name in aliases or normalize_name(r_name) in normalized_aliases):
-                                driver_result = r
-                                break
+            finish_pos = class_pos = status = total_time = best_lap_time = start_number = None
+            if driver_result:
+                status = driver_result.get("status")
+                total_time = driver_result.get("totalTime")
+                best_lap_time = format_lap_value(driver_result.get("bestTime"))
+                start_number = driver_result.get("startNumber")
+                try:
+                    finish_pos = int(driver_result.get("position"))
+                except (TypeError, ValueError):
+                    pass
+                try:
+                    class_pos = int(driver_result.get("positionInClass"))
+                except (TypeError, ValueError):
+                    pass
 
-                        finish_pos = None
-                        class_pos = None
-                        status = None
-                        total_time = None
-                        best_lap_time = None
-                        start_number = None
-                        is_race = (matched_types[0] == "race")
+            class_name = class_key(result_row_class(driver_result, session_raw), alias_map)
+            is_race = "race" in matched_types
 
-                        if driver_result:
-                            status = driver_result.get("status")
-                            total_time = driver_result.get("totalTime")
-                            best_lap_time = driver_result.get("bestTime")
-                            start_number = driver_result.get("startNumber")
-                            
-                            try:
-                                finish_pos = int(driver_result.get("position"))
-                            except (TypeError, ValueError):
-                                pass
-                                
-                            try:
-                                class_pos = int(driver_result.get("positionInClass"))
-                            except (TypeError, ValueError):
-                                pass
+            pos_map = {p: (r.get("name") or (r.get("competitor") or {}).get("name")) for p, r in by_pos.items()}
+            laps, lap_stats = summarize_lap_rows(
+                _driver_rows_in_session(lap_rows_by_sid.get(sid, []), key, sid, pos_map),
+                ignore_outliers=ignore_outliers,
+            )
+            best_lap = lap_stats["best"]
 
-                        # Fetch the driver's class name from driver_result or fallback to session
-                        driver_cls = None
-                        if driver_result:
-                            driver_cls = first_non_empty(
-                                driver_result.get("resultClass"),
-                                driver_result.get("class"),
-                            )
+            if is_race and best_lap is not None:
+                current = class_stats[class_name]["best_lap"]
+                if current is None or best_lap < current:
+                    class_stats[class_name]["best_lap"] = best_lap
 
-                        raw_class_name = first_non_empty(
-                            driver_cls,
-                            session_raw.get("classification"),
-                            session_raw.get("class"),
-                            session_raw.get("classificationName"),
-                            session_raw.get("className")
-                        )
-                        class_name = "Unknown Class"
-                        if raw_class_name:
-                            status_cls, resolved_cls = normalize_classification(raw_class_name, alias_map)
-                            if status_cls == "ok":
-                                class_name = resolved_cls
+            session_name = session_raw.get("name") or session_raw.get("sessionName") or f"Session #{sid}"
+            start_time_raw = first_non_empty(
+                session_raw.get("startTime"),
+                session_raw.get("scheduledStart"),
+                session_raw.get("start_date"),
+                session_raw.get("date"),
+            )
+            date_display = format_datetime_display(start_time_raw, include_time=True) or "N/A"
+            date_only = format_datetime_display(start_time_raw, include_time=False) or "N/A"
 
-                        laps = laps_by_driver.get(key, [])
-                        best_lap = min(laps) if laps else None
+            if best_lap is not None and (all_time_best_seconds is None or best_lap < all_time_best_seconds):
+                all_time_best_seconds = best_lap
+                all_time_best_session = session_name
+                all_time_best_date = date_only
 
-                        if is_race and status != "DNS":
-                            total_starts += 1
-                            class_stats[class_name]["starts"] += 1
-                            if status == "Normal" and class_pos is not None:
-                                if class_pos == 1:
-                                    total_wins += 1
-                                    class_stats[class_name]["wins"] += 1
-                                if class_pos <= 3:
-                                    total_podiums += 1
-                                    class_stats[class_name]["podiums"] += 1
-                            
-                            if best_lap is not None:
-                                if class_stats[class_name]["best_lap"] is None or best_lap < class_stats[class_name]["best_lap"]:
-                                    class_stats[class_name]["best_lap"] = best_lap
+            cv_val = lap_stats["cv"]
+            driver_sessions.append({
+                "session_id": sid,
+                "session_name": session_name,
+                "class_name": class_name,
+                "session_type": "Race" if is_race else matched_types[0].title(),
+                "date_display": date_display,
+                "date_only": date_only,
+                "lap_count": lap_stats["lap_count"],
+                "mean_display": format_lap(lap_stats["mean"]) if lap_stats["mean"] else "N/A",
+                "stdev_display": f"{lap_stats['stdev']:.3f}s" if lap_stats["stdev"] else "N/A",
+                "cv": cv_val,
+                "cv_display": f"{cv_val * 100:.2f}%" if cv_val is not None else "N/A",
+                "laps": laps,
+                "finish_pos": finish_pos,
+                "class_pos": class_pos,
+                "status": status,
+                "total_time": total_time,
+                # Our filtered best when we have laps; the timing system's own
+                # bestTime can be a glitch lap (e.g. a missed loop)
+                "best_lap_time": format_lap(best_lap) if best_lap is not None else best_lap_time,
+                "start_number": start_number,
+            })
 
-                        session_name = session_raw.get("name") or session_raw.get("sessionName") or f"Session #{sid}"
-                        
-                        start_time_raw = first_non_empty(
-                            session_raw.get("startTime"),
-                            session_raw.get("scheduledStart"),
-                            session_raw.get("start_date"),
-                            session_raw.get("date"),
-                        )
-                        date_display = format_datetime_display(start_time_raw, include_time=True) or "N/A"
-                        date_only = format_datetime_display(start_time_raw, include_time=False) or "N/A"
-                        
-                        if best_lap is not None:
-                            if all_time_best_seconds is None or best_lap < all_time_best_seconds:
-                                all_time_best_seconds = best_lap
-                                all_time_best_session = session_name
-                                all_time_best_date = date_only
-                        
-                        formatted_laps = []
-                        filtered_laps = value.get("filtered_laps", laps)
-                        non_outliers_pool = list(filtered_laps) if filtered_laps else []
-
-                        for i, lap in enumerate(laps):
-                            is_outlier = False
-                            if ignore_outliers:
-                                if lap in non_outliers_pool:
-                                    non_outliers_pool.remove(lap)
-                                else:
-                                    is_outlier = True
-
-                            formatted_laps.append({
-                                "number": i + 1,
-                                "seconds": lap,
-                                "display": format_seconds(lap),
-                                "is_best": lap == best_lap,
-                                "is_outlier": is_outlier,
-                            })
-
-                        mean_val = value.get("mean")
-                        stdev_val = value.get("stdev")
-                        cv_val = value.get("cv")
-
-                        driver_sessions.append({
-                            "session_id": sid,
-                            "session_name": session_name,
-                            "class_name": class_name,
-                            "session_type": matched_types[0].title(),
-                            "date_display": date_display,
-                            "date_only": date_only,
-                            "lap_count": len(laps) if not ignore_outliers else len(filtered_laps),
-                            "mean_display": format_seconds(mean_val) if mean_val else "N/A",
-                            "stdev_display": f"{stdev_val:.3f}s" if stdev_val else "N/A",
-                            "cv_display": f"{cv_val * 100:.2f}%" if cv_val is not None else "N/A",
-                            "laps": formatted_laps,
-                            "finish_pos": finish_pos,
-                            "class_pos": class_pos,
-                            "status": status,
-                            "total_time": total_time,
-                            "best_lap_time": best_lap_time,
-                            "start_number": start_number,
-                        })
-
-        driver_sessions.sort(key=lambda s: s["session_id"], reverse=True)
+        driver_sessions.sort(key=lambda s: int(s["session_id"]), reverse=True)
 
         win_rate = (total_wins / total_starts * 100) if total_starts > 0 else 0.0
         podium_rate = (total_podiums / total_starts * 100) if total_starts > 0 else 0.0
-        
-        # Class stats will be enriched with class-specific best lap ranks and sorted lower down
+
         if all_time_best_seconds is not None:
-            all_time_best_display = format_seconds(all_time_best_seconds)
+            all_time_best_display = format_lap(all_time_best_seconds)
             if all_time_best_date and all_time_best_date != "N/A":
                 all_time_best_event = f"{all_time_best_session} ({all_time_best_date})"
             else:
@@ -736,184 +755,78 @@ def driver_stats_breakdown(org_id, driver_name):
             all_time_best_display = "N/A"
             all_time_best_event = ""
 
-        # Peak career consistency (lowest CV in any session)
-        valid_cvs = []
-        for s in driver_sessions:
-            try:
-                if s.get("cv_display") != "N/A":
-                    cv_val = float(s["cv_display"].replace("%", ""))
-                    # Filter out exactly 0.00% or extremely small CVs (<= 0.02%)
-                    # as these represent data/timing anomalies rather than real lap consistency.
-                    if cv_val > 0.02:
-                        valid_cvs.append((cv_val, s["session_name"], s.get("date_only", "N/A")))
-            except (TypeError, ValueError):
-                pass
+        # Session CVs at or below 0.02% are timing anomalies, not consistency
+        def valid_cv_pct(s):
+            cv = s.get("cv")
+            if cv is None or s["lap_count"] < 2:
+                return None
+            pct = cv * 100
+            return pct if pct > 0.02 else None
+
+        valid_cvs = [(valid_cv_pct(s), s) for s in driver_sessions]
+        valid_cvs = [(v, s) for v, s in valid_cvs if v is not None]
         if valid_cvs:
-            best_cv, best_cv_sess, best_cv_date = min(valid_cvs, key=lambda x: x[0])
+            best_cv, best_cv_s = min(valid_cvs, key=lambda x: x[0])
             peak_consistency_val = f"{best_cv:.2f}%"
-            if best_cv_date and best_cv_date != "N/A":
-                peak_consistency_sess = f"{best_cv_sess} ({best_cv_date})"
+            if best_cv_s.get("date_only") and best_cv_s["date_only"] != "N/A":
+                peak_consistency_sess = f"{best_cv_s['session_name']} ({best_cv_s['date_only']})"
             else:
-                peak_consistency_sess = best_cv_sess
+                peak_consistency_sess = best_cv_s["session_name"]
         else:
             peak_consistency_val = "N/A"
             peak_consistency_sess = ""
 
-        # Consistency Trend (Earliest vs. Recent session averages)
-        # Filter out anomaly CVs <= 0.02% from trend calculations too
-        def get_valid_cv_float(s):
-            try:
-                val = float(s.get("cv_display", "").replace("%", ""))
-                return val if val > 0.02 else None
-            except (TypeError, ValueError):
-                return None
-
-        chrono_sessions = sorted(
-            [s for s in driver_sessions if s.get("cv_display") != "N/A" and get_valid_cv_float(s) is not None],
-            key=lambda s: (s.get("date_only") or "9999-99-99", s["session_id"])
-        )
-        trend_text = "N/A"
-        trend_direction = "stable"
+        # Trend: average CV of the first third of sessions vs the last third
+        chrono = sorted(valid_cvs, key=lambda x: (x[1].get("date_only") or "9999-99-99", int(x[1]["session_id"])))
+        trend = consistency_trend([v for v, _s in chrono])
         trend_timeframe = ""
-        
-        if len(chrono_sessions) >= 2:
-            # Extract timeframe years
-            def get_session_year(s_id):
-                s_raw = session_map.get(s_id, {})
-                for field in ["startTime", "scheduledStart", "start_date", "date"]:
-                    val = s_raw.get(field)
-                    if val:
-                        match = re.search(r'\b(19|20)\d{2}\b', str(val))
-                        if match:
-                            return match.group(0)
-                return None
-                
-            first_year = get_session_year(chrono_sessions[0]["session_id"])
-            last_year = get_session_year(chrono_sessions[-1]["session_id"])
-            if first_year and last_year:
-                if first_year == last_year:
-                    trend_timeframe = f"({first_year})"
-                else:
-                    trend_timeframe = f"({first_year}–{last_year})"
+        if trend["direction"]:
+            first_year = (chrono[0][1].get("date_only") or "")[:4]
+            last_year = (chrono[-1][1].get("date_only") or "")[:4]
+            if first_year.isdigit() and last_year.isdigit():
+                trend_timeframe = f"({first_year})" if first_year == last_year else f"({first_year}-{last_year})"
 
-            def parse_cv(s):
-                try:
-                    return float(s["cv_display"].replace("%", ""))
-                except (TypeError, ValueError):
-                    return None
-            cv_vals = [parse_cv(s) for s in chrono_sessions]
-            cv_vals = [v for v in cv_vals if v is not None]
-            if len(cv_vals) >= 2:
-                # Compare absolute first data point to absolute last data point
-                first_val = cv_vals[0]
-                last_val = cv_vals[-1]
-                delta = first_val - last_val  # Positive is improvement (lower CV)
-                if delta > 0.05:
-                    trend_text = f"Improving by {delta:.2f}pp ({first_val:.2f}% → {last_val:.2f}%)"
-                    trend_direction = "improving"
-                elif delta < -0.05:
-                    trend_text = f"Declining by {abs(delta):.2f}pp ({first_val:.2f}% → {last_val:.2f}%)"
-                    trend_direction = "declining"
-                else:
-                    trend_text = f"Stable ({first_val:.2f}% → {last_val:.2f}%)"
-                    trend_direction = "stable"
-
-        # Compute best lap for all drivers, grouped by resolved class
-        # driver_class_best_laps[class_name][driver_name_norm] = best_lap_seconds
-        # We cache class_rankings directly on the bundle dict in memory to avoid
-        # recalculating this across different driver pages (huge performance win).
-        # We key it by the serialized alias_map so it refreshes if aliases change.
+        # Best-lap rank per class, across every driver, cached on the bundle
         alias_map_key = json.dumps(alias_map, sort_keys=True)
-        if "class_rankings_cache" not in bundle:
-            bundle["class_rankings_cache"] = {}
+        directory_key = (directory or {}).get("total_drivers"), _directory_calculated_at
 
-        if alias_map_key in bundle["class_rankings_cache"]:
-            class_rankings = bundle["class_rankings_cache"][alias_map_key]
-        else:
-            driver_class_best_laps = defaultdict(dict)
-            for key, val in enriched.items():
-                name = val.get("name")
-                if not name:
-                    continue
-                
-                # Resolve session class name using alias_map
-                raw_cls = val.get("class_name") or val.get("resultClass") or val.get("class")
-                if not raw_cls:
-                    s_id = key.split("_")[0].replace("session", "")
-                    s_raw = session_map.get(s_id, {})
-                    raw_cls = first_non_empty(
-                        s_raw.get("classification"),
-                        s_raw.get("class"),
-                        s_raw.get("classificationName"),
-                        s_raw.get("className")
-                    )
-                
-                resolved_cls = "Unknown Class"
-                if raw_cls:
-                    status_c, resolved_c = normalize_classification(raw_cls, alias_map)
-                    if status_c == "ok":
-                        resolved_cls = resolved_c
-                
-                laps = laps_by_driver.get(key, [])
-                filtered_laps = val.get("filtered_laps", laps)
-                non_outliers = [lap for lap in filtered_laps if lap > 0.1]
-                if non_outliers:
-                    best = min(non_outliers)
-                    norm_name = normalize_name(name)
-                    current_best = driver_class_best_laps[resolved_cls].get(norm_name)
-                    if current_best is None or best < current_best:
-                        driver_class_best_laps[resolved_cls][norm_name] = best
-                        
-            # Sort each class's best laps
-            class_rankings = {}
-            for cls, driver_laps in driver_class_best_laps.items():
-                class_rankings[cls] = sorted(driver_laps.items(), key=lambda x: x[1])
-            
-            bundle["class_rankings_cache"][alias_map_key] = class_rankings
+        def person_index():
+            index = {}
+            for r in (directory or {}).get("drivers", []):
+                for a in r.get("aliases", []):
+                    index[a] = r["name"]
+            return index
 
-        # Starts/wins/podiums ranks across all drivers at this track, from the
-        # cached directory (backfilled inline for orgs that predate the key)
-        directory, _directory_calculated_at = _load_driver_directory(org_id_int)
-        starts_rank = None
-        wins_rank = None
-        podiums_rank = None
-        total_drivers_starts = 0
-        total_drivers_wins = 0
-        if directory:
-            dir_rows = directory.get("drivers", [])
-            total_drivers_starts = directory.get("total_drivers", len(dir_rows))
-            total_drivers_wins = total_drivers_starts
-            norm_self = normalize_name(driver_name)
-            matches = [r for r in dir_rows if r["key"] == norm_self or r["key"] in normalized_aliases]
-            if matches:
-                # min == the first match in rank order, same as the old
-                # first-match-in-sorted-list behavior
-                starts_rank = min(r["starts_rank"] for r in matches)
-                wins_rank = min(r["wins_rank"] for r in matches)
-                podiums_rank = min(r["podiums_rank"] for r in matches)
+        class_rankings = bundle_memo(
+            bundle,
+            ("class_rankings", alias_map_key, directory_key),
+            lambda: class_best_lap_rankings(
+                enriched, results_payloads, session_map, alias_map, person_index(), session_types=["race"]
+            ),
+        )
+        self_person = dir_row["name"] if dir_row else normalize_name(driver_name)
 
-        # Enrich class_stats with best lap rank and rates
+        starts_rank = wins_rank = podiums_rank = None
+        total_drivers_starts = total_drivers_wins = 0
+        if dir_row:
+            total_drivers_starts = total_drivers_wins = directory.get("total_drivers", 0)
+            starts_rank = dir_row["starts_rank"]
+            wins_rank = dir_row["wins_rank"]
+            podiums_rank = dir_row["podiums_rank"]
+
         for cls, cstats in class_stats.items():
             starts = cstats["starts"]
             cstats["win_rate"] = f"{(cstats['wins'] / starts * 100):.1f}%" if starts > 0 else "0.0%"
             cstats["podium_rate"] = f"{(cstats['podiums'] / starts * 100):.1f}%" if starts > 0 else "0.0%"
-            
-            # Find fastest lap rank for this driver in this class
+
             rank_display = ""
-            if cls in class_rankings and cstats["best_lap"] is not None:
-                sorted_laps = class_rankings[cls]
-                total_in_class = len(sorted_laps)
-                driver_rank = None
-                for idx, (norm_name, _lap_time) in enumerate(sorted_laps):
-                    if norm_name == normalize_name(driver_name) or norm_name in normalized_aliases:
-                        driver_rank = idx + 1
-                        break
+            if cstats["best_lap"] is not None and cls in class_rankings:
+                ranking = class_rankings[cls]
+                driver_rank = next((i + 1 for i, (person, _lap) in enumerate(ranking) if person == self_person), None)
                 if driver_rank:
-                    rank_display = f" (P{driver_rank} of {total_in_class})"
+                    rank_display = f" (P{driver_rank} of {len(ranking)})"
+            cstats["best_lap_display"] = f"{format_lap(cstats['best_lap'])}{rank_display}" if cstats["best_lap"] else "N/A"
 
-            cstats["best_lap_display"] = f"{format_seconds(cstats['best_lap'])}{rank_display}" if cstats["best_lap"] else "N/A"
-
-            # Compare against the org's curated official track record for this class
             record_gap_display = ""
             holds_record = False
             record_entry = curated_fastest.get(cls)
@@ -934,6 +847,7 @@ def driver_stats_breakdown(org_id, driver_name):
             org=org_view,
             org_id=org_id_int,
             driver_name=driver_name,
+            display_name=dir_row["name"] if dir_row else driver_name,
             aliases=sorted(aliases),
             overall_stats=overall_stats,
             driver_sessions=driver_sessions,
@@ -951,8 +865,7 @@ def driver_stats_breakdown(org_id, driver_name):
             all_time_best_event=all_time_best_event,
             peak_consistency_val=peak_consistency_val,
             peak_consistency_sess=peak_consistency_sess,
-            trend_text=trend_text,
-            trend_direction=trend_direction,
+            trend=trend,
             trend_timeframe=trend_timeframe,
             consistency_rank=consistency_rank,
             total_drivers_consistency=total_drivers_consistency,
@@ -961,8 +874,10 @@ def driver_stats_breakdown(org_id, driver_name):
             wins_rank=wins_rank,
             total_drivers_wins=total_drivers_wins,
             podiums_rank=podiums_rank,
+            directory_missing=dir_row is None and not directory_is_current(directory),
         )
     except Exception as exc:
+        current_app.logger.exception(f"Driver report failed for {driver_name!r} in org {org_id_int}")
         return render_template(
             "driver_stats_breakdown.html",
             org=org_view,
@@ -1054,7 +969,7 @@ def org_class_pace(org_id):
             for cls in classes:
                 secs = series.get(cls, [None] * len(years))[i]
                 cells.append({
-                    "display": format_seconds(secs) if secs else "—",
+                    "display": format_lap(secs) if secs else "—",
                     "count": counts.get(cls, [0] * len(years))[i],
                 })
             table_rows.append({"year": year, "cells": cells})
@@ -1316,6 +1231,7 @@ def org_most_improved(org_id):
     most_improved = None
     most_declined = None
     calculated_at = None
+    payload_outdated = False
     try:
         with storage.connect() as conn:
             row = conn.execute(
@@ -1329,34 +1245,9 @@ def org_most_improved(org_id):
             calculated_at = row["calculated_at"]
             _touch_org_stats_access(org_id_int, session_types_key)
 
-            # If the database payload was generated with the old limit=15 cap,
-            # automatically recalculate inline to cache the full list of drivers.
-            if most_improved is not None and len(most_improved) <= 15:
-                try:
-                    from speedhive.analyzers.analyze_consistency import (
-                        get_most_improved_rankings,
-                        load_session_types_from_storage,
-                    )
-
-                    from app.analysis_cache import get_org_analysis
-
-                    enriched = get_org_analysis(storage, org_id_int, ignore_outliers)["enriched"]
-                    s_map = load_session_types_from_storage(storage, org_id_int)
-                    min_laps = get_stats_min_laps(org_id_int)
-                    
-                    full_improved, full_declined = get_most_improved_rankings(
-                        enriched, s_map, session_types=session_types_list, min_laps=min_laps, limit=None
-                    )
-                    
-                    _store_org_stats_payload(
-                        org_id_int, session_types_key,
-                        {"most_improved": full_improved, "most_declined": full_declined},
-                    )
-
-                    most_improved = full_improved
-                    most_declined = full_declined
-                except Exception as e:
-                    current_app.logger.warning(f"Failed to auto-recalculate full most_improved: {e}")
+            # Older payloads (e.g. the old top-15 cap) are shown with an
+            # update prompt; recomputing belongs to the Recalculate button
+            payload_outdated = payload.get("version") != MOST_IMPROVED_VERSION
     except Exception as e:
         current_app.logger.warning(f"Error loading most-improved stats from DB for org {org_id_int}: {e}")
 
@@ -1375,7 +1266,7 @@ def org_most_improved(org_id):
         session_types=session_types_list,
         session_types_str=session_types_str,
         ignore_outliers=ignore_outliers,
-        freshness=stats_freshness(org_id_int, variant_calculated_at=calculated_at),
+        freshness=_freshness_with_version(org_id_int, calculated_at, payload_outdated),
         error=request.args.get("error"),
     )
 
@@ -1402,7 +1293,11 @@ def _recalc_most_improved(org_id_int, session_types_list, ignore_outliers):
     most_improved, most_declined = get_most_improved_rankings(
         enriched, session_map, session_types=session_types_list, min_laps=min_laps, limit=None
     )
-    _store_org_stats_payload(org_id_int, session_types_key, {"most_improved": most_improved, "most_declined": most_declined})
+    _store_org_stats_payload(
+        org_id_int,
+        session_types_key,
+        {"version": MOST_IMPROVED_VERSION, "most_improved": most_improved, "most_declined": most_declined},
+    )
 
 
 def generate_org_most_improved(org_id):
@@ -1474,6 +1369,7 @@ def org_wins_podiums(org_id):
     most_wins = None
     most_podiums = None
     calculated_at = None
+    payload_outdated = False
     try:
         with storage.connect() as conn:
             row = conn.execute(
@@ -1487,34 +1383,7 @@ def org_wins_podiums(org_id):
             calculated_at = row["calculated_at"]
             _touch_org_stats_access(org_id_int, WINS_PODIUMS_CACHE_KEY)
 
-            # If the database payload was generated with the old limit=15 cap,
-            # automatically recalculate inline to cache the full list of drivers.
-            if most_wins is not None and len(most_wins) <= 15:
-                try:
-                    from speedhive.analyzers.analyze_consistency import (
-                        load_session_types_from_storage,
-                    )
-                    from speedhive.analyzers.analyze_results import (
-                        get_wins_podiums_rankings,
-                    )
-
-                    from app.analysis_cache import get_org_analysis
-
-                    # bundle results are already deduped, so no laps_payloads needed
-                    results_payloads = get_org_analysis(storage, org_id_int, True)["results_payloads"]
-                    s_map = load_session_types_from_storage(storage, org_id_int)
-
-                    full_wins, full_podiums = get_wins_podiums_rankings(results_payloads, s_map, limit=None)
-                    
-                    _store_org_stats_payload(
-                        org_id_int, WINS_PODIUMS_CACHE_KEY,
-                        {"most_wins": full_wins, "most_podiums": full_podiums},
-                    )
-
-                    most_wins = full_wins
-                    most_podiums = full_podiums
-                except Exception as e:
-                    current_app.logger.warning(f"Failed to auto-recalculate full wins/podiums: {e}")
+            payload_outdated = payload.get("version") != WINS_PODIUMS_VERSION
     except Exception as e:
         current_app.logger.warning(f"Error loading wins/podiums stats from DB for org {org_id_int}: {e}")
 
@@ -1529,25 +1398,18 @@ def org_wins_podiums(org_id):
         most_podiums=most_podiums or [],
         active_tab="stats",
         active_stats_tab="wins_podiums",
-        freshness=stats_freshness(org_id_int, variant_calculated_at=calculated_at),
+        min_starts=MIN_STARTS_FOR_RATES,
+        freshness=_freshness_with_version(org_id_int, calculated_at, payload_outdated),
         error=request.args.get("error"),
     )
 
 
 def _recalc_wins_podiums(org_id_int):
-    """Compute and store the wins/podiums leaderboard payload. Shared by the
-    Wins & Podiums page's Recalculate button and the Operations page's
-    recalculate-all action."""
-    from speedhive.analyzers.analyze_consistency import load_session_types_from_storage
-    from speedhive.analyzers.analyze_results import get_wins_podiums_rankings
-
-    from app.analysis_cache import get_org_analysis
-
-    # bundle results are already deduped, so no laps_payloads needed
-    results_payloads = get_org_analysis(storage, org_id_int, True)["results_payloads"]
-    session_map = load_session_types_from_storage(storage, org_id_int)
-    most_wins, most_podiums = get_wins_podiums_rankings(results_payloads, session_map, limit=None)
-    _store_org_stats_payload(org_id_int, WINS_PODIUMS_CACHE_KEY, {"most_wins": most_wins, "most_podiums": most_podiums})
+    """Compute and store the wins/podiums leaderboard payload (from the same
+    driver directory as the Drivers table). Shared by the Wins & Podiums
+    page's Recalculate button and the Operations page's recalculate-all
+    action."""
+    _recalc_driver_totals(org_id_int)
 
 
 def generate_org_wins_podiums(org_id):
@@ -1675,7 +1537,7 @@ def register_routes(app):
     app.add_url_rule("/org/<org_id>/stats", "org_stats", org_stats)
     app.add_url_rule("/org/<org_id>/stats/generate", "generate_org_stats", generate_org_stats, methods=["POST"])
     app.add_url_rule("/org/<org_id>/stats/generate-all", "generate_org_all_stats", generate_org_all_stats, methods=["POST"])
-    app.add_url_rule("/org/<org_id>/stats/driver/<driver_name>", "driver_stats_breakdown", driver_stats_breakdown)
+    app.add_url_rule("/org/<org_id>/stats/driver/<path:driver_name>", "driver_stats_breakdown", driver_stats_breakdown)
     app.add_url_rule("/org/<org_id>/stats/class-pace", "org_class_pace", org_class_pace)
     app.add_url_rule("/org/<org_id>/stats/class-pace/generate", "generate_org_class_pace", generate_org_class_pace, methods=["POST"])
     app.add_url_rule("/org/<org_id>/stats/class-pace/settings", "set_class_pace_config", set_class_pace_config, methods=["POST"])
