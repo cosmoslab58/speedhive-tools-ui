@@ -22,13 +22,16 @@ lint:
 run:
     SPEEDHIVE_INSECURE_COOKIES=1 ./venv/bin/flask run --host=0.0.0.0 --port=8854
 
-# Deploy from anywhere (ssh to bodhi and run deploy-local there). The manual
-# path when CI can't do it -- an Actions outage, a missed webhook.
+# Deploy from anywhere (ssh to the deploy host and run deploy-local there). The
+# manual path when CI can't do it -- an Actions outage, a missed webhook.
+# DEPLOY_HOST is an ssh host name or alias (default: bodhi).
+deploy_host := env_var_or_default("DEPLOY_HOST", "bodhi")
+
 deploy:
-    ssh bodhi.lab 'cd ~/projects/speedhive-tools-ui && just deploy-local'
+    ssh {{deploy_host}} 'cd ~/projects/speedhive-tools-ui && just deploy-local'
 
 # Build speedhive-tools-ui:local and redeploy the Portainer stack (portainer-stack.yml), rolling
-# back to :previous unless healthy in 90 s. Run on bodhi (CI's deploy job calls this).
+# back to :previous unless healthy in 90 s. Run on the deploy host (CI's deploy job calls this).
 deploy-local:
     ~/projects/apps/shared/ops/portainer-deploy.sh speedhive-tools-ui {{justfile_directory()}}/portainer-stack.yml speedhive-tools-ui {{justfile_directory()}} {{justfile_directory()}}/Dockerfile speedhive-tools-ui
 

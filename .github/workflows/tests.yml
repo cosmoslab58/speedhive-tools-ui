@@ -48,13 +48,13 @@ jobs:
         # The host checkout is what gets built: refuse another branch, a checkout that is not
         # origin/main, or uncommitted changes (.env and data/ are gitignored).
         run: |
-          cd /home/nathan/projects/speedhive-tools-ui
+          cd "$HOME/projects/speedhive-tools-ui"
           git pull --ff-only
           git submodule update --init --recursive
           test "$(git rev-parse --abbrev-ref HEAD)" = main || { echo "not on main"; exit 1; }
           git fetch -q origin main
           test "$(git rev-parse HEAD)" = "$(git rev-parse origin/main)" || { echo "checkout is not origin/main"; exit 1; }
-          if [ -n "$(git status --porcelain)" ]; then git status --short; echo "uncommitted or untracked files on bodhi"; exit 1; fi
+          if [ -n "$(git status --porcelain)" ]; then git status --short; echo "uncommitted or untracked files in the host checkout"; exit 1; fi
 
       - name: Build and redeploy the Portainer stack (rolls back unless healthy)
-        run: just --justfile /home/nathan/projects/speedhive-tools-ui/justfile deploy-local
+        run: just --justfile "$HOME/projects/speedhive-tools-ui/justfile" deploy-local

@@ -1,14 +1,20 @@
 name: Build and Push Docker Image
 
 on:
-  push:
-    branches:
-      - main
+  # Publish only what passed: runs after "Tests & Linting" finishes for a push to main, and
+  # the job below skips unless that run succeeded.
+  workflow_run:
+    workflows: ["Tests & Linting"]
+    types: [completed]
+    branches: [main]
   # Manual and nightly rebuilds (patch-watch rebuild-stale dispatches this when the base image moves)
   workflow_dispatch:
 
 jobs:
   build-and-push:
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event != 'pull_request')
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -18,6 +24,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v5
         with:
+          # the commit the tests ran on (workflow_run otherwise checks out the default branch head)
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
           # requirements.txt installs ./speedhive-tools, which is a git
           # submodule -- without this the directory checks out empty and
           # the pip install inside the Dockerfile fails.
@@ -44,4 +52,4 @@ jobs:
           push: true
           tags: |
             ghcr.io/${{ github.repository_owner }}/speedhive-tools-ui:latest
-            ghcr.io/${{ github.repository_owner }}/speedhive-tools-ui:${{ github.sha }}
+            ghcr.io/${{ github.repository_owner }}/speedhive-tools-ui:${{ github.event.workflow_run.head_sha || github.sha }}
