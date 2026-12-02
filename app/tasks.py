@@ -446,6 +446,10 @@ def _run_refresh_task(task_id: str, org_id: int, mode: str, backfill_events: int
         warning="; ".join(notes) or None,
     )
 
+    if status == "stopped":
+        # Stopped on purpose (by the user, or by an org removal): no follow-up
+        # scan or recalc, which could otherwise recreate a removed org's data.
+        return
     _trigger_track_records_rescan(org_id)
     # Stats recalc is expensive, so only re-run it when this sync actually
     # touched data; a no-op sync leaves the caches (and their freshness) alone.

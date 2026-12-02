@@ -118,6 +118,11 @@ def notify_review_queue(org_id: int, *, force: bool = False) -> dict:
         if not candidates:
             return {"status": "skipped", "reason": "No pending candidates."}
         queue_ids = {candidate_identity(c) for c in candidates}
+        if not _notified_path(p).exists() and track_records.load_candidates(p).get("last_notified_fingerprint"):
+            # First run after the switch from the old whole-queue fingerprint:
+            # that queue was already emailed, so start from it instead of
+            # emailing everyone the same list again.
+            _save_notified(p, queue_ids)
         notified = _load_notified(p)
         new_ids = queue_ids - notified
         if not force and settings["de_duplicate"] and not new_ids:

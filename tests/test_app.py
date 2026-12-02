@@ -1764,10 +1764,20 @@ def test_stats_pages_do_not_recompute_on_get(client, stats_org, monkeypatch):
     assert json.loads(row["payload"]) == {"most_wins": [], "most_podiums": []}
 
 
-def test_analysis_cache_keeps_two_bundles():
+def test_analysis_cache_holds_two_orgs_with_both_variants():
     from app import analysis_cache
 
-    assert analysis_cache._MAX_BUNDLES == 2
+    assert analysis_cache._MAX_BUNDLES == 4
+
+
+def test_an_empty_secret_file_refuses_to_start(tmp_path):
+    import pytest
+    from app import load_secret_files
+
+    empty = tmp_path / "flask_secret_key"
+    empty.write_text("  \n")
+    with pytest.raises(RuntimeError):
+        load_secret_files({"FLASK_SECRET_KEY_FILE": str(empty)})
 
 
 def test_lap_records_cached_until_stats_recalculated():

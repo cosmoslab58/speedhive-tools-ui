@@ -20,7 +20,9 @@ from speedhive.utils.lap_analysis import (
     dedupe_session_ids,
 )
 
-_MAX_BUNDLES = 2
+# Two live orgs x two variants (outliers kept / ignored); fewer thrashes and
+# rebuilds (~20 s, under the global lock) block stats pages for every org.
+_MAX_BUNDLES = 4
 _lock = threading.Lock()
 _cache: "OrderedDict[tuple, tuple]" = OrderedDict()
 

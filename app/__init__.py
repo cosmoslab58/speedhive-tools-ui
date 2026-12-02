@@ -35,7 +35,12 @@ def load_secret_files(environ=os.environ):
     for name in SECRET_ENV_VARS:
         path = environ.get(f"{name}_FILE")
         if path:
-            environ[name] = Path(path).read_text(encoding="utf-8").strip()
+            value = Path(path).read_text(encoding="utf-8").strip()
+            if not value:
+                # An empty mounted file would pass the "is it set" checks and
+                # /healthz, then break every login (Flask refuses an empty key).
+                raise RuntimeError(f"{name}_FILE ({path}) is empty")
+            environ[name] = value
 
 
 load_secret_files()
