@@ -18,9 +18,6 @@ from flask import (
 from speedhive.exporters.export_lap_records import get_lap_records
 from speedhive.ndjson import dumps_ndjson_record
 from speedhive.utils.lap_analysis import safe_int
-from speedhive.workflows.refresh_org_cache import (
-    refresh_org_cache as refresh_org_cache_bundle,
-)
 
 from app import client, storage
 from app.db import (
@@ -36,9 +33,10 @@ from app.tasks import (
     MAX_ORG_EVENTS,
     _get_running_task_for_org,
     _get_task,
-    _new_task,
     _run_refresh_task,
     _update_task,
+    claim_refresh_task,
+    get_active_tasks_for_org,
 )
 
 DEFAULT_INCREMENTAL_BACKFILL_EVENTS = int(os.environ.get("SPEEDHIVE_INCREMENTAL_BACKFILL_EVENTS", "3"))
@@ -89,56 +87,49 @@ def refresh_org(org_id):
     )
 
     if request.accept_mimetypes.accept_json and not request.accept_mimetypes.accept_html:
-        running_task = _get_running_task_for_org(org_id_int)
-        if running_task:
-            return jsonify({
-                "task_id": running_task["task_id"],
-                "org_id": org_id_int,
-                "mode": running_task["mode"],
-                "already_running": True
-            })
-        task_id = _new_task(org_id_int, mode)
-        t = threading.Thread(
-            target=_run_refresh_task,
-            args=(task_id, org_id_int, mode, backfill_events),
-            daemon=True,
-        )
-        t.start()
-        return jsonify({"task_id": task_id, "org_id": org_id_int, "mode": mode})
+        return _start_refresh(org_id_int, mode, backfill_events)
 
-    # Legacy synchronous path (fallback for no-JS)
-    running_task = _get_running_task_for_org(org_id_int)
-    if running_task:
-        return redirect(url_for("org_details", org_id=org_id_int, notice="A refresh is already running for this organization."))
+    # No-JS fallback: the same claimed task, run inside the request.
+    task_id, created = claim_refresh_task(org_id_int, mode)
+    if not created:
+        return redirect(url_for("org_details", org_id=org_id_int, notice="A sync is already running for this organization."))
+    _run_refresh_task(task_id, org_id_int, mode, backfill_events)
+    task = _get_task(task_id) or {}
+    if task.get("status") == "error":
+        return redirect(url_for("org_details", org_id=org_id_int, error=f"Refresh failed: {task.get('error')}"))
+    summary = task.get("summary") or {}
+    mode_label = "Full" if mode == "full" else "Incremental"
+    notice = (
+        f"{mode_label} refresh complete for org {org_id_int}: "
+        f"{summary.get('refreshed_events', 0)} events updated, "
+        f"{summary.get('refreshed_sessions', 0)} sessions updated, "
+        f"{summary.get('new_events_detected', 0)} new events found. "
+        f"Completed at {format_saved_at_display(summary.get('last_refresh_at'))}."
+    )
+    if task.get("warning"):
+        notice += f" Note: {task['warning']}."
+    return redirect(url_for("org_details", org_id=org_id_int, notice=notice))
 
-    try:
-        summary = refresh_org_cache_bundle(
-            client=client,
-            org_id=org_id_int,
-            mode=mode,
-            max_events=MAX_ORG_EVENTS,
-            recent_backfill_events=backfill_events if mode == "incremental" else 0,
-            cleanup_on_full=True,
-            storage=storage,
-        )
-        refreshed = format_saved_at_display(summary.get("last_refresh_at"))
-        mode_label = "Full" if mode == "full" else "Incremental"
 
-        # Keep the primary stats views fresh, same as the async sync path
-        if summary.get("refreshed_events") or summary.get("refreshed_sessions"):
-            from app.tasks import trigger_stats_recalc
-            trigger_stats_recalc(org_id_int, scope="primary")
-
-        notice = (
-            f"{mode_label} refresh complete for org {org_id_int}: "
-            f"{summary.get('refreshed_events', 0)} events updated, "
-            f"{summary.get('refreshed_sessions', 0)} sessions updated, "
-            f"{summary.get('new_events_detected', 0)} new events found. "
-            f"Completed at {refreshed}."
-        )
-        return redirect(url_for("org_details", org_id=org_id_int, notice=notice))
-    except Exception as exc:
-        return redirect(url_for("org_details", org_id=org_id_int, error=f"Refresh failed: {exc}"))
+def _start_refresh(org_id_int, mode, backfill_events):
+    """Claim the org's sync slot and start the Data-page sync in the
+    background; if any sync already holds it, report that one instead."""
+    task_id, created = claim_refresh_task(org_id_int, mode)
+    if not created:
+        running = _get_task(task_id) or {}
+        return jsonify({
+            "task_id": task_id,
+            "org_id": org_id_int,
+            "mode": running.get("mode"),
+            "already_running": True,
+        })
+    t = threading.Thread(
+        target=_run_refresh_task,
+        args=(task_id, org_id_int, mode, backfill_events),
+        daemon=True,
+    )
+    t.start()
+    return jsonify({"task_id": task_id, "org_id": org_id_int, "mode": mode})
 
 
 def refresh_org_start(org_id):
@@ -162,23 +153,7 @@ def refresh_org_start(org_id):
         ),
     )
 
-    running_task = _get_running_task_for_org(org_id_int)
-    if running_task:
-        return jsonify({
-            "task_id": running_task["task_id"],
-            "org_id": org_id_int,
-            "mode": running_task["mode"],
-            "already_running": True
-        })
-
-    task_id = _new_task(org_id_int, mode)
-    t = threading.Thread(
-        target=_run_refresh_task,
-        args=(task_id, org_id_int, mode, backfill_events),
-        daemon=True,
-    )
-    t.start()
-    return jsonify({"task_id": task_id, "org_id": org_id_int, "mode": mode})
+    return _start_refresh(org_id_int, mode, backfill_events)
 
 
 def clear_org_cache_files(org_id: int):
@@ -233,6 +208,10 @@ def clear_org_cache_files(org_id: int):
 
     storage.delete_org(org_id)
 
+    # The org's own folder: settings.json (with any API key overrides),
+    # curated and rejected track records, the review queue, parse caches.
+    _delete_org_files(org_id)
+
     # The database file itself stays even when no orgs remain: deleting it
     # left the -wal/-shm files behind, dropped the app-owned tables
     # (org_stats, background_tasks) and stranded every module still holding
@@ -245,11 +224,59 @@ def clear_org_cache_files(org_id: int):
     _wipe_dir_contents(legacy_cache_root)
 
 
+ORG_OVERRIDE_KEYS = (
+    "RESEND_API_KEY", "NOTIFICATION_FROM_EMAIL", "NOTIFICATION_TO_EMAILS",
+    "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL",
+)
+
+
+def _delete_org_files(org_id: int) -> None:
+    from speedhive.workflows.track_records import curation as track_records
+
+    from app.tasks import TRACK_RECORDS_ROOT
+    org_dir = TRACK_RECORDS_ROOT / str(org_id)
+    # Under the org lock, so a curated edit can't land halfway through.
+    with track_records.org_lock(track_records.paths_for_org(TRACK_RECORDS_ROOT, org_id)):
+        shutil.rmtree(org_dir, ignore_errors=True)
+    # Per-org overrides saved through Settings are also live in the environment.
+    for key in ORG_OVERRIDE_KEYS:
+        os.environ.pop(f"{key}_{org_id}", None)
+
+
+# How long Remove waits for a running sync to stop before giving up.
+REMOVE_WAIT_SECONDS = 10
+
+
+def _wait_for_org_tasks(org_id: int, timeout: float) -> list:
+    """Ask a running sync to stop and wait up to `timeout` seconds for every
+    task of the org to finish. Returns the tasks still running."""
+    import time
+    for task in get_active_tasks_for_org(org_id):
+        if task["task_type"] == "refresh_org" and task["status"] == "running":
+            _update_task(task["task_id"], status="stopping", stop_requested=True)
+    deadline = time.monotonic() + timeout
+    while True:
+        active = get_active_tasks_for_org(org_id)
+        if not active or time.monotonic() >= deadline:
+            return active
+        time.sleep(0.25)
+
+
 def clear_cache(org_id):
     try:
         org_id_int = int(org_id)
+    except ValueError:
+        return redirect(url_for("index", error="Invalid organization ID."))
+    still_running = _wait_for_org_tasks(org_id_int, REMOVE_WAIT_SECONDS)
+    if still_running:
+        kinds = ", ".join(sorted({t["task_type"].replace("_", " ") for t in still_running}))
+        return redirect(url_for(
+            "org_operations", org_id=org_id_int,
+            error=f"Not removed: a background task is still running for this organization ({kinds}). Try again when it finishes.",
+        ))
+    try:
         clear_org_cache_files(org_id_int)
-        return redirect(url_for("index", notice="Organization removed from the local store successfully."))
+        return redirect(url_for("index", notice="Organization and all of its local data removed."))
     except Exception as exc:
         return redirect(url_for("index", error=f"Failed to delete local data: {exc}"))
 
@@ -452,6 +479,14 @@ def org_operations(org_id):
     from app.db import get_org_view, read_events_from_store, read_org_refresh_state
     org_view = get_org_view(org_id_int)
     org_refresh_state = read_org_refresh_state(org_id_int)
+    # Events the last sync could not fetch (the library keeps them in the
+    # raw refresh state; the status summary above leaves them out).
+    raw_state = storage.get_refresh_state(org_id_int).payload
+    raw_state = raw_state if isinstance(raw_state, dict) else {}
+    sync_failures = {
+        "failed": raw_state.get("failed_event_ids") or {},
+        "abandoned": raw_state.get("abandoned_event_ids") or [],
+    }
     _events_data, events_meta = read_events_from_store(org_id_int)
     cache_status = events_meta
     dumps_list = _list_org_dumps(org_id_int)
@@ -474,6 +509,7 @@ def org_operations(org_id):
         org_id=org_id_int,
         org_name=org_view.get("name"),
         org_refresh_state=org_refresh_state,
+        sync_failures=sync_failures,
         dumps=dumps_list,
         dump_history=dumps_list,
         incremental_backfill_events=DEFAULT_INCREMENTAL_BACKFILL_EVENTS,

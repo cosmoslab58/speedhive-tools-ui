@@ -77,6 +77,12 @@
                 {% if org_refresh_state %}
                     <span class="text-muted small ms-auto">{{ org_refresh_state.events_cached }} events &bull; {{ org_refresh_state.sessions_cached }} sessions</span>
                 {% endif %}
+                {% if sync_failures.failed %}
+                    <span class="text-warning small w-100">{{ sync_failures.failed|length }} event(s) failed in the last sync and will be retried next time: {% for eid, err in sync_failures.failed.items() %}#{{ eid }} ({{ err|truncate(80) }}){% if not loop.last %}; {% endif %}{% endfor %}</span>
+                {% endif %}
+                {% if sync_failures.abandoned %}
+                    <span class="text-warning small w-100">Gave up on {{ sync_failures.abandoned|length }} event(s) after repeated failures (kept as cached): {% for eid in sync_failures.abandoned %}#{{ eid }}{% if not loop.last %}, {% endif %}{% endfor %}</span>
+                {% endif %}
             </div>
 
             <hr class="border-secondary border-opacity-25 my-3">
@@ -234,11 +240,11 @@
     <div class="col-lg-6">
         <div class="glass-card">
             <h3 class="h5 fw-bold mb-1 text-danger">Danger zone</h3>
-            <div class="text-muted small mb-3">Removes this organization and all of its synced data from this install. Curated track records and settings files are kept. This cannot be undone &mdash; create a backup first if in doubt.</div>
-            <form method="post" action="/org/{{ org.id }}/clear-cache" onsubmit="return confirm('Permanently delete all local data for this organization? This cannot be undone.');">
+            <div class="text-muted small mb-3">Removes this organization from this install and deletes all of its data: synced events and sessions, stats, backups, <strong>curated track records</strong>, rejected records, the review queue, and its settings (including API keys). Its public track-records feed stops working. A running sync is stopped first. This cannot be undone &mdash; export the curated records and create a backup first if in doubt.</div>
+            <form method="post" action="/org/{{ org.id }}/clear-cache" onsubmit="return confirm('Remove this organization and delete ALL of its data, including its curated track records, rejected records and settings (API keys)? The public track-records feed will stop working. This cannot be undone.');">
 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
                 <button class="btn-custom-outline border-danger text-danger" type="submit">
-                    Delete local data
+                    Remove organization and delete curated records
                 </button>
             </form>
         </div>
@@ -389,7 +395,7 @@
                 .then(function (r) { return r.json(); })
                 .then(function (task) {
                     updateStatusUI(task);
-                    if (task.status !== "running") {
+                    if (task.status !== "running" && task.status !== "stopping") {
                         onRefreshFinished(task);
                     }
                 })
