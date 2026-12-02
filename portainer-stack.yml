@@ -1,13 +1,17 @@
-# bodhi's deployment: Portainer stack `speedhive-tools-ui` (env 8). docker-compose.yml stays the
-# generic quickstart for anyone else; this file is what runs at speedhive.cosmoslab.dev.
+# bodhi's deployment: Portainer stack `speedhive-tools-ui`. docker-compose.yml stays the generic
+# quickstart for anyone else; this file is what runs at speedhive.cosmoslab.dev.
 #
 # Deploy: `just deploy-local` (CI's deploy job runs it after the tests pass on main) -> the shared
-# ~/projects/apps/shared/ops/portainer-deploy.sh: docker build speedhive-tools-ui:local, keep the
-# running image as speedhive-tools-ui:previous, redeploy this file through Portainer, roll back unless
-# healthy in 90 s. Portainer runs compose inside its own container, so no build:, no env_file:, no
-# relative paths. Edit the stack here, not in the Portainer editor: the next deploy overwrites it.
-# Secrets: .env (gitignored, mode 600, only on bodhi) is mounted read-only and loaded at start by
-# the entrypoint wrapper, so no secret value is in this file or in Portainer's database.
+# portainer-deploy.sh: docker build speedhive-tools-ui:local, keep the running image as
+# speedhive-tools-ui:previous, redeploy this file through Portainer, roll back unless healthy in
+# 90 s. Portainer runs compose inside its own container, so no build:, no env_file:, no relative
+# paths and no ${...}: the host paths below are real on purpose. Edit the stack here, not in the
+# Portainer editor: the next deploy overwrites it.
+#
+# Secrets: one file per secret in /home/nathan/.secrets/speedhive-tools-ui/ (mode 600, owned by
+# uid 1000), each mounted read-only under /run/secrets and named by a *_FILE variable, so no
+# secret value is in this file, in Portainer's database or in the container's environment
+# listing. See "Deployment" in the README for creating them.
 # The GHCR image (docker-build-push.yml) is still published for others; bodhi never pulls it.
 name: speedhive-tools-ui
 services:
@@ -25,19 +29,32 @@ services:
         tag: "{{.Name}}"
     environment:
       - SPEEDHIVE_DATA_DIR=/app/data
-      # Caddy on edge, the public front door. The login throttle trusts its
-      # X-Forwarded-For; any other caller is throttled by its own address.
+      - SPEEDHIVE_MAX_ORG_EVENTS=500   # sync event cap (the app default is 150)
+      # Caddy on edge, the public front door. The login throttle and the access log trust its
+      # X-Forwarded-For; any other caller is identified by its own address.
       - SPEEDHIVE_TRUSTED_PROXIES=192.168.4.120
+      - SPEEDHIVE_UI_PASSWORD_FILE=/run/secrets/ui_password
+      - FLASK_SECRET_KEY_FILE=/run/secrets/flask_secret_key
+      - ANTHROPIC_API_KEY_FILE=/run/secrets/anthropic_api_key
+    # All interfaces: Caddy on edge and the monitor reach bodhi:8854 over the LAN, and the guest
+    # firewall (policy_in DROP) is what keeps everyone else out.
     ports:
       - "8854:8854"
     volumes:
       - /home/nathan/projects/speedhive-tools-ui/data:/app/data
-      # SPEEDHIVE_UI_PASSWORD, FLASK_SECRET_KEY, SPEEDHIVE_MAX_ORG_EVENTS, ANTHROPIC_API_KEY
-      - /home/nathan/projects/speedhive-tools-ui/.env:/run/secrets/speedhive.env:ro
-    entrypoint: ["/bin/sh", "-c", "set -a; . /run/secrets/speedhive.env; set +a; exec \"$$@\"", "speedhive-tools-ui"]
-    command: ["gunicorn", "--bind", "0.0.0.0:8854", "--workers", "1", "--worker-class", "gthread", "--threads", "8", "--timeout", "180", "--graceful-timeout", "30", "--access-logfile", "-", "--error-logfile", "-", "app:app"]
+      - /home/nathan/.secrets/speedhive-tools-ui/ui_password:/run/secrets/ui_password:ro
+      - /home/nathan/.secrets/speedhive-tools-ui/flask_secret_key:/run/secrets/flask_secret_key:ro
+      - /home/nathan/.secrets/speedhive-tools-ui/anthropic_api_key:/run/secrets/anthropic_api_key:ro
+    # Hardening: only the data volume and /tmp are writable. /tmp holds backup ZIPs while they are
+    # built or restored (an upload may unpack to 8x SPEEDHIVE_MAX_UPLOAD_MB), hence the size.
+    read_only: true
+    tmpfs:
+      - /tmp:size=1g,mode=1777
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8854/login', timeout=4)"]
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8854/healthz', timeout=4)"]
       interval: 60s
       timeout: 5s
       retries: 3

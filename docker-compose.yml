@@ -1,5 +1,5 @@
-# Quickstart: `docker compose up -d --build` with a .env next to this file.
-# (bodhi, speedhive.cosmoslab.dev, runs portainer-stack.yml instead: see the README.)
+# Quickstart: `docker compose up -d --build` with a .env next to this file (see the README).
+# The public instance runs portainer-stack.yml instead.
 services:
   web:
     container_name: speedhive-tools-ui
@@ -7,18 +7,18 @@ services:
     restart: unless-stopped
     environment:
       - SPEEDHIVE_DATA_DIR=/app/data
-      # site login password; value lives in the gitignored .env file
-      - SPEEDHIVE_UI_PASSWORD=${SPEEDHIVE_UI_PASSWORD}
-      # signs the login session cookie; the app refuses to start without it.
-      # Value lives in .env (a random 64-hex string)
+      # site login password
+      - SPEEDHIVE_UI_PASSWORD=${SPEEDHIVE_UI_PASSWORD:?set SPEEDHIVE_UI_PASSWORD in .env}
+      # signs the login session cookie; the app refuses to start without it (a random 64-hex string)
       - FLASK_SECRET_KEY=${FLASK_SECRET_KEY:?set FLASK_SECRET_KEY in .env}
-      # event-count cap applied to every sync (incremental and full); value lives in .env
-      - SPEEDHIVE_MAX_ORG_EVENTS=${SPEEDHIVE_MAX_ORG_EVENTS}
-      # shared Anthropic key for AI-assisted record parsing; an org's own key
-      # in its settings.json still wins. Optional, value lives in .env
+      # session cookies are Secure (https only) unless this is 1; plain http on a LAN needs 1
+      - SPEEDHIVE_INSECURE_COOKIES=${SPEEDHIVE_INSECURE_COOKIES:-0}
+      # event-count cap applied to every sync (incremental and full)
+      - SPEEDHIVE_MAX_ORG_EVENTS=${SPEEDHIVE_MAX_ORG_EVENTS:-150}
+      # shared Anthropic key for AI-assisted record parsing; an org's own key wins. Optional
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}
-      # Set to your reverse proxy's address so the login throttle trusts its X-Forwarded-For.
-      # - SPEEDHIVE_TRUSTED_PROXIES=192.168.1.10
+      # behind a reverse proxy: its address, so the login throttle and access log trust X-Forwarded-For
+      - SPEEDHIVE_TRUSTED_PROXIES=${SPEEDHIVE_TRUSTED_PROXIES:-}
     ports:
       - "8854:8854"
     volumes:
