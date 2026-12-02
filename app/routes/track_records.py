@@ -190,14 +190,19 @@ def org_track_records_review_apply(org_id):
     if not final_record["classAbbreviation"] or not final_record["lapTime"] or not final_record["date"]:
         return redirect(url_for("org_track_records_review", org_id=org_id_int, error="Class, lap time, and date are required to approve a candidate."))
 
-    curated = track_records.load_curated(p)
-    curated["records"].append(final_record)
-    curated["date"] = utc_now().strftime("%Y-%m-%d")
-    track_records.save_curated(p, curated)
+    if track_records.lap_time_to_seconds(final_record["lapTime"]) is None:
+        return redirect(url_for("org_track_records_review", org_id=org_id_int, error=f"'{final_record['lapTime']}' is not a valid lap time (use m:ss.mmm or ss.mmm)."))
 
-    payload = track_records.load_candidates(p)
-    payload["candidates"] = [c for c in payload.get("candidates", []) if _track_records_candidate_identity(c) != identity]
-    track_records.save_candidates(p, payload)
+    # The library's per-org lock: a scan saving at the same moment can't undo this.
+    with track_records.org_lock(p):
+        payload = track_records.load_candidates(p)
+        payload["candidates"] = [c for c in payload.get("candidates", []) if _track_records_candidate_identity(c) != identity]
+        track_records.save_candidates(p, payload)
+
+        curated = track_records.load_curated(p)
+        curated.setdefault("records", []).append(final_record)
+        curated["date"] = utc_now().strftime("%Y-%m-%d")
+        track_records.save_curated(p, curated)
 
     _trigger_track_records_rescan(org_id_int)
     return redirect(url_for("org_track_records_review", org_id=org_id_int, notice=f"Approved {final_record['classAbbreviation']} — {final_record['lapTime']} by {final_record['driverName']}."))
@@ -217,19 +222,20 @@ def org_track_records_review_reject(org_id):
         request.form.get("orig_date"),
     )
 
-    rejected_payload = track_records.load_rejected(p)
-    rejected_payload.setdefault("rejected", []).append({
-        "classAbbreviation": identity[0],
-        "lapTime": identity[1],
-        "driverName": identity[2],
-        "date": identity[3],
-        "rejected_at": iso_utc(utc_now()),
-    })
-    track_records.save_rejected(p, rejected_payload)
+    with track_records.org_lock(p):
+        rejected_payload = track_records.load_rejected(p)
+        rejected_payload.setdefault("rejected", []).append({
+            "classAbbreviation": identity[0],
+            "lapTime": identity[1],
+            "driverName": identity[2],
+            "date": identity[3],
+            "rejected_at": iso_utc(utc_now()),
+        })
+        track_records.save_rejected(p, rejected_payload)
 
-    payload = track_records.load_candidates(p)
-    payload["candidates"] = [c for c in payload.get("candidates", []) if _track_records_candidate_identity(c) != identity]
-    track_records.save_candidates(p, payload)
+        payload = track_records.load_candidates(p)
+        payload["candidates"] = [c for c in payload.get("candidates", []) if _track_records_candidate_identity(c) != identity]
+        track_records.save_candidates(p, payload)
 
     return redirect(url_for("org_track_records_review", org_id=org_id_int, notice=f"Rejected {identity[0]} — {identity[1]} by {identity[2]}."))
 
@@ -570,7 +576,8 @@ def org_track_records_settings(org_id):
             config_data.pop("overrides", None)
 
         track_records.save_json(settings_file, config_data)
-        track_records.save_json(alias_map_file, alias_map_data)
+        with track_records.org_lock(track_records.paths_for_org(TRACK_RECORDS_ROOT, org_id_int)):
+            track_records.save_json(alias_map_file, alias_map_data)
 
         notif_data, parsing_data, stats_data, env_settings = _read_org_settings(org_id_int)
         return render_template(
@@ -742,8 +749,11 @@ def org_track_records_notify(org_id):
             for c in candidates
         ])
         fingerprint = ",".join(fingerprint_list)
-        candidates_data["last_notified_fingerprint"] = fingerprint
-        track_records.save_candidates(p, candidates_data)
+        # Re-read under the lock: a scan may have rewritten candidates while the email was sent.
+        with track_records.org_lock(p):
+            fresh = track_records.load_candidates(p)
+            fresh["last_notified_fingerprint"] = fingerprint
+            track_records.save_candidates(p, fresh)
 
         return jsonify({"success": True, "resend_response": resend_response})
     except Exception as exc:

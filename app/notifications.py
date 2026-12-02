@@ -94,9 +94,12 @@ def _auto_notify_for_org(org_id: int) -> None:
             print(f"[Notifier] Sending review notification for Org {org_id} to {to_emails}...")
             _send_resend_notification(org_id, candidates, resend_api_key, from_email, to_emails)
 
-            # Update last_notified_fingerprint on disk
-            candidates_data["last_notified_fingerprint"] = fingerprint
-            track_records.save_candidates(p, candidates_data)
+            # Update last_notified_fingerprint on disk, re-reading under the
+            # org lock: a scan may have rewritten candidates while the email was sent.
+            with track_records.org_lock(p):
+                fresh = track_records.load_candidates(p)
+                fresh["last_notified_fingerprint"] = fingerprint
+                track_records.save_candidates(p, fresh)
             print(f"[Notifier] Notification sent successfully for Org {org_id}.")
         else:
             print(f"[Notifier] Pending candidates for Org {org_id} have not changed. Skipping duplicate email.")
