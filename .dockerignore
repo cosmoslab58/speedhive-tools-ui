@@ -2,9 +2,19 @@ __pycache__
 *.pyc
 .env
 .git
+**/.git
 .gitignore
+.github
+.claude
 README.md
 .venv
+.venv-*
 venv
+tests
+speedhive-tools/build
+speedhive-tools/tests
+docker-compose.yml
+portainer-stack.yml
+justfile
 # runtime data (SQLite cache, per-org settings with API keys) is a volume, never image content
 data

@@ -2,22 +2,32 @@ FROM python:3.12-slim
 
 WORKDIR /app
 
-COPY requirements.txt .
+# The root filesystem is read-only in production: no .pyc files, unbuffered logs.
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1
+
+# Third-party dependencies first, in their own layer: a speedhive-tools bump
+# below does not reinstall them.
+COPY requirements-deps.txt .
+RUN pip install --no-cache-dir -r requirements-deps.txt
+
+# The speedhive library (git submodule), then the app.
 COPY speedhive-tools ./speedhive-tools
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --no-cache-dir "./speedhive-tools[llm]"
 
 COPY . .
 
-# Run as an unprivileged user. uid/gid 1000 on purpose: it is nathan on bodhi,
-# the owner of the bind-mounted ./data (see docker-compose.yml), which the app
-# writes (per-org settings, caches, dumps). Temp files go to /tmp; gunicorn
-# needs a writable home for its control socket, hence --create-home.
+# Run as an unprivileged user. uid/gid 1000 on purpose: it owns the
+# bind-mounted data directory on the host, which the app writes (per-org
+# settings, caches, dumps). Temp files go to /tmp.
 RUN groupadd --gid 1000 app \
     && useradd --uid 1000 --gid 1000 --create-home --shell /usr/sbin/nologin app
 USER 1000:1000
 
 EXPOSE 8854
 
-# Single worker so the in-process org-analysis cache (app/analysis_cache.py,
-# ~175MB per org) is shared by every request instead of duplicated per worker
-CMD ["gunicorn", "--bind", "0.0.0.0:8854", "--workers", "1", "--worker-class", "gthread", "--threads", "8", "--timeout", "180", "--graceful-timeout", "30", "--access-logfile", "-", "--error-logfile", "-", "app:app"]
+HEALTHCHECK --interval=60s --timeout=5s --retries=3 --start-period=60s --start-interval=3s \
+    CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8854/healthz', timeout=4)"]
+
+# Settings (single worker, threads, access log) live in gunicorn.conf.py.
+CMD ["gunicorn", "-c", "gunicorn.conf.py", "app:app"]
