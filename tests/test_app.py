@@ -1772,6 +1772,7 @@ def test_analysis_cache_holds_two_orgs_with_both_variants():
 
 def test_an_empty_secret_file_refuses_to_start(tmp_path):
     import pytest
+
     from app import load_secret_files
 
     empty = tmp_path / "flask_secret_key"
