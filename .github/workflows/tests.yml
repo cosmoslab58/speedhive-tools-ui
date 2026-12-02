@@ -39,7 +39,10 @@ jobs:
   deploy:
     needs: [test]
     if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.repository == 'cosmoslab58/speedhive-tools-ui'
-    runs-on: self-hosted
+    # The dedicated bodhi-public runner (org runner group public-deploy): it serves only this
+    # repo's tests.yml on refs/heads/main, so a fork PR's copy of this file can't reach bodhi.
+    # The org's Default group (bodhi-org) no longer accepts public repos.
+    runs-on: [self-hosted, bodhi-public]
     concurrency:
       group: deploy-speedhive-tools-ui
       cancel-in-progress: false
