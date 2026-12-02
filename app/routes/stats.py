@@ -1,5 +1,6 @@
 import json
 from collections import defaultdict
+from datetime import UTC
 
 from flask import current_app, redirect, render_template, request, url_for
 from speedhive.settings import get_stats_min_laps, read_org_settings
@@ -1446,9 +1447,9 @@ def _recalc_all_stats_for_org(org_id_int, scope="all", progress_cb=None, logger=
     keys = set(PRIMARY_STATS_KEYS)
     pruned = 0
     if scope == "all":
-        from datetime import datetime, timedelta, timezone
+        from datetime import datetime, timedelta
 
-        cutoff = iso_utc(datetime.now(timezone.utc) - timedelta(days=STALE_VARIANT_PRUNE_DAYS))
+        cutoff = iso_utc(datetime.now(UTC) - timedelta(days=STALE_VARIANT_PRUNE_DAYS))
         with storage.connect() as conn:
             primary_placeholders = ", ".join(["?"] * len(PRIMARY_STATS_KEYS))
             cur = conn.execute(

@@ -1,6 +1,6 @@
 import re
 from collections.abc import Callable
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -515,16 +515,14 @@ def _read_dump_manifest(dump_dir: Path) -> dict[str, Any] | None:
 
 
 def _dump_dir_name(saved_at: str | None) -> str:
-    from datetime import timezone
     saved_dt = parse_iso_utc(saved_at)
     if not saved_dt:
         return "unknown"
-    return saved_dt.astimezone(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    return saved_dt.astimezone(UTC).strftime("%Y%m%dT%H%M%SZ")
 
 
 def _archive_existing_latest_dump(org_id: int) -> Path | None:
     import shutil
-    from datetime import timezone
     dump_root = _dump_root_for_org(org_id)
     current_manifest = _read_dump_manifest(dump_root)
     if not current_manifest:
@@ -532,7 +530,7 @@ def _archive_existing_latest_dump(org_id: int) -> Path | None:
 
     archive_id = _dump_dir_name(current_manifest.get("saved_at"))
     if archive_id == "unknown":
-        archive_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        archive_id = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
 
     archive_root = _dump_history_root_for_org(org_id) / archive_id
     archive_root.parent.mkdir(parents=True, exist_ok=True)

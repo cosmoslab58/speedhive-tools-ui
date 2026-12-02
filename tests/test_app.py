@@ -874,6 +874,14 @@ def test_stopping_a_finished_task_is_refused(client):
     assert resp.status_code == 409
 
 
+def test_refresh_routes_only_answer_for_refresh_tasks(client):
+    from app.tasks import _insert_task_locked, _tasks_lock
+    with _tasks_lock:
+        other = _insert_task_locked(42, "track_records", {"kind": "scan", "phase": "Starting"})
+    assert client.get(f"/refresh/status/{other}").status_code == 404
+    assert client.post(f"/refresh/stop/{other}").status_code == 404
+
+
 def test_login_throttle_locks_out_after_repeated_failures(anon_client):
     """Five free misses, then a 429 with Retry-After, even for the right password."""
     from app import UI_PASSWORD, throttle

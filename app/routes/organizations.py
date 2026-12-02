@@ -281,8 +281,15 @@ def clear_cache(org_id):
         return redirect(url_for("index", error=f"Failed to delete local data: {exc}"))
 
 
-def refresh_status(task_id):
+def _refresh_task(task_id):
+    """The Data-page refresh task with this id, or None. Other task types
+    (track records, stats recalc) have their own status routes."""
     task = _get_task(task_id)
+    return task if task is not None and task.get("task_type") == "refresh_org" else None
+
+
+def refresh_status(task_id):
+    task = _refresh_task(task_id)
     if task is None:
         return jsonify({"error": "Task not found"}), 404
     task.pop("summary", None)
@@ -290,7 +297,7 @@ def refresh_status(task_id):
 
 
 def refresh_stop(task_id):
-    task = _get_task(task_id)
+    task = _refresh_task(task_id)
     if task is None:
         return jsonify({"error": "Task not found"}), 404
     # Only a running task can be stopped. Marking a finished one "stopping"
