@@ -26,7 +26,9 @@
             <div class="glass-card">
                 <div class="text-muted small">Lap Times</div>
                 <h1 class="h2 fw-bold mb-1">{{ driver_name }}</h1>
-                <p class="text-muted mb-2">Lap-by-lap timing for this session, with consistency metrics.</p>
+                <p class="text-muted mb-2">Lap-by-lap timing for this session. Lap 1 and pit laps are left out of the stats{% if ignore_outliers %}, and so are outliers{% endif %}.
+                    <a href="?ignore_outliers={{ '0' if ignore_outliers else '1' }}" class="text-info text-decoration-none ms-1">{% if ignore_outliers %}Count outliers{% else %}Leave out outliers{% endif %}</a>
+                </p>
                 {% if global_org_id %}
                     <a href="{{ url_for('driver_stats_breakdown', org_id=global_org_id, driver_name=driver_name) }}" class="btn-custom-outline py-1 px-3 fs-7"><i class="fa-solid fa-id-card me-1"></i>View driver stats</a>
                 {% endif %}
@@ -38,7 +40,7 @@
             <div class="glass-card h-100">
                 <h3 class="h5 fw-bold mb-3"><i class="fa-solid fa-calculator text-info"></i> Performance Stats</h3>
                 <ul class="meta-list">
-                    <li><span>Total Laps</span><span class="val">{{ stats.lap_count }}</span></li>
+                    <li><span>Laps Counted</span><span class="val">{{ stats.lap_count }} of {{ laps|length }}</span></li>
                     <li><span>Best Lap</span><span class="val text-info fw-bold">{{ stats.best_lap }}</span></li>
                     <li><span>Mean Lap</span><span class="val">{{ stats.mean }}</span></li>
                     <li><span>Median Lap</span><span class="val">{{ stats.median }}</span></li>
@@ -75,14 +77,15 @@
                         </thead>
                         <tbody>
                             {% for lap in laps %}
-                                <tr {% if lap.is_outlier %}class="text-muted" title="Outlier ignored from stats"{% endif %}>
-                                    <td class="text-secondary fw-semibold">#{{ lap.lapNumber or lap.lap or loop.index }} {% if lap.is_outlier %}(Outlier){% endif %}</td>
-                                    <td class="fw-semibold text-info {% if lap.is_outlier %}text-decoration-line-through text-muted{% endif %}">{{ lap.lapTime or lap.lap_time or 'N/A' }}</td>
+                                {% set muted = lap.is_outlier or lap.excluded %}
+                                <tr {% if muted %}class="text-muted" title="Left out of stats"{% endif %}>
+                                    <td class="text-secondary fw-semibold">#{{ lap.number }} {% if lap.excluded == 'Start' %}(Start){% elif lap.is_outlier %}(Outlier){% endif %}</td>
+                                    <td class="fw-semibold text-info {% if muted %}text-decoration-line-through text-muted{% endif %}">{{ lap.display }}</td>
                                     <td class="text-secondary">{{ lap.speed or '—' }}</td>
                                     <td class="text-secondary">
-                                        {% if lap.sectorTimes or lap.sector_times %}
+                                        {% if lap.sectors %}
                                             <div class="d-flex gap-2">
-                                                {% for s in (lap.sectorTimes or lap.sector_times) %}
+                                                {% for s in lap.sectors %}
                                                     <span class="badge-custom badge-neutral">{{ s }}</span>
                                                 {% endfor %}
                                             </div>
@@ -91,7 +94,7 @@
                                         {% endif %}
                                     </td>
                                     <td class="text-end">
-                                        {% if lap.inPit or lap.pit %}
+                                        {% if lap.excluded == 'Pit' %}
                                             <span class="badge-custom badge-alert"><i class="fa-solid fa-wrench"></i> In Pit</span>
                                         {% else %}
                                             <span class="badge-custom badge-ok"><i class="fa-solid fa-road"></i> Track</span>
@@ -115,8 +118,8 @@
         {% set lap_labels = [] %}
         {% set lap_seconds = [] %}
         {% for lap in laps %}
-            {% set _ = lap_labels.append("Lap " ~ (lap.lapNumber or lap.lap or loop.index)) %}
-            {% set _ = lap_seconds.append(parse_time_value(lap.lapTime or lap.lap_time) or none) %}
+            {% set _ = lap_labels.append("Lap " ~ lap.number) %}
+            {% set _ = lap_seconds.append(lap.seconds) %}
         {% endfor %}
         const labels = {{ lap_labels|tojson }};
         const data = {{ lap_seconds|tojson }};
@@ -124,16 +127,16 @@
         const brand = rootStyles.getPropertyValue("--brand").trim() || "#06b6d4";
         const muted = rootStyles.getPropertyValue("--text-muted").trim() || "#9ca3af";
 
-        // Matches speedhive.utils.lap_analysis.format_seconds's M:SS.mmm
-        // convention used everywhere else in the app.
+        // Same m:ss.fff as app.driver_stats.format_lap, used everywhere
+        // else in the app: always minutes and three decimals.
         function formatSecondsAsTime(seconds) {
-            if (seconds === null || seconds === undefined || isNaN(seconds)) return "N/A";
-            const minutes = Math.floor(seconds / 60);
-            const secs = seconds - minutes * 60;
-            if (minutes > 0) {
-                return `${minutes}:${secs.toFixed(3).padStart(6, "0")}`;
-            }
-            return secs.toFixed(3);
+            if (seconds === null || seconds === undefined || isNaN(seconds) || seconds < 0) return "N/A";
+            const millis = Math.round(seconds * 1000);
+            const minutes = Math.floor(millis / 60000);
+            const rem = millis - minutes * 60000;
+            const secs = Math.floor(rem / 1000);
+            const ms = rem - secs * 1000;
+            return `${minutes}:${String(secs).padStart(2, "0")}.${String(ms).padStart(3, "0")}`;
         }
 
         const ctx = document.getElementById("lapChartCanvas");

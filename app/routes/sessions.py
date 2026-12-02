@@ -3,10 +3,8 @@ import json
 from flask import Response, render_template, request
 from speedhive.utils.lap_analysis import (
     build_lap_chart_from_laps,
-    compute_lap_statistics,
     first_non_empty,
     normalize_result_row,
-    parse_time_value,
     safe_int,
 )
 
@@ -19,6 +17,7 @@ from app.db import (
     read_results_from_store,
     read_session_from_store,
 )
+from app.driver_stats import format_lap, summarize_lap_rows
 from app.utils import (
     _country_name_from_value,
     extract_event_datetime,
@@ -253,29 +252,26 @@ def lap_times(session_id, driver_id):
             elif lookup_mode == "sn":
                 driver_name = f"Start Number {lookup_value}"
 
-        ignore_outliers = request.args.get("ignore_outliers") in ("1", "true", "True")
-        if ignore_outliers:
-            times = []
-            for lap in driver_laps:
-                time_str = lap.get("lapTime") or lap.get("lap_time")
-                if time_str:
-                    sec = parse_time_value(time_str)
-                    if sec is not None and sec > 0:
-                        times.append((lap, sec))
-            from speedhive.utils.lap_analysis import filter_outlier_laps
-            filtered_seconds = filter_outlier_laps([t[1] for t in times])
-            filtered_seconds_pool = list(filtered_seconds)
-            for lap, sec in times:
-                if sec in filtered_seconds_pool:
-                    filtered_seconds_pool.remove(sec)
-                    lap["is_outlier"] = False
-                else:
-                    lap["is_outlier"] = True
+        # Same filter as the driver report and every Stats page: lap 1 and pit
+        # laps never count, outliers are left out unless asked for
+        ignore_outliers = request.args.get("ignore_outliers", "1") in ("1", "true", "True")
+        summary_laps, summary = summarize_lap_rows(driver_laps, ignore_outliers=ignore_outliers)
+        laps_view = []
+        for lap in summary_laps:
+            raw = lap["row"]
+            laps_view.append({**lap, "speed": raw.get("speed"), "sectors": raw.get("sectorTimes") or raw.get("sector_times") or []})
 
-        stats = compute_lap_statistics(driver_laps, ignore_outliers=ignore_outliers)
+        stats = {
+            "lap_count": summary["lap_count"],
+            "best_lap": format_lap(summary["best"]) if summary["best"] is not None else "N/A",
+            "mean": format_lap(summary["mean"]) if summary["mean"] is not None else "N/A",
+            "median": format_lap(summary["median"]) if summary["median"] is not None else "N/A",
+            "stdev": f"{summary['stdev']:.3f}" if summary["stdev"] is not None else "N/A",
+            "cv": f"{summary['cv'] * 100:.2f}%" if summary["cv"] is not None else "N/A",
+        }
         return render_template(
             "lap_times.html",
-            laps=driver_laps,
+            laps=laps_view,
             stats=stats,
             driver_name=driver_name,
             session_id=session_id,
