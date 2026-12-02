@@ -10,7 +10,6 @@ from flask import (
     redirect,
     render_template,
     request,
-    session,
     url_for,
 )
 from speedhive.exporters.export_curated_track_records import (
@@ -18,8 +17,6 @@ from speedhive.exporters.export_curated_track_records import (
 )
 from speedhive.llm import DEFAULT_MODEL
 from speedhive.settings import (
-    get_bulk_parser_for_org,
-    get_org_env_var,
     get_org_env_var_override,
     get_org_env_var_with_source,
 )
@@ -28,17 +25,22 @@ from speedhive.workflows.track_records.import_curated import (
     import_curated_track_records_ndjson,
 )
 
-from app import client, storage
+from app import client, is_authenticated, storage
 from app.db import get_org_view, list_stored_orgs
-from app.notifications import _send_resend_notification
+from app.notifications import (
+    NOTIFICATION_DEFAULTS,
+    notification_recipients,
+    notify_review_queue,
+)
 from app.tasks import (
     TRACK_RECORDS_ROOT,
     _get_running_track_records_task_for_org,
     _get_track_records_task,
-    _new_track_records_task,
     _run_track_records_scan_only_task,
     _run_track_records_sync_task,
     _trigger_track_records_rescan,
+    claim_track_records_scan_task,
+    claim_track_records_sync_task,
 )
 from app.utils import (
     iso_utc,
@@ -55,6 +57,19 @@ def _track_records_candidate_identity(candidate):
         proposed.get("driverName"),
         proposed.get("date"),
     )
+
+
+def _remove_candidate(p, identity):
+    """Drop the candidate with this identity from the review queue. Caller
+    holds the org lock. Returns False if it was not there (already handled)."""
+    payload = track_records.load_candidates(p)
+    candidates = payload.get("candidates", [])
+    remaining = [c for c in candidates if _track_records_candidate_identity(c) != identity]
+    if len(remaining) == len(candidates):
+        return False
+    payload["candidates"] = remaining
+    track_records.save_candidates(p, payload)
+    return True
 
 
 def _is_stored_org(org_id_int):
@@ -89,7 +104,7 @@ def org_track_records_sync(org_id):
     # Anonymous callers (GitLab CI) get the freshness-checked sync only; a
     # forced or full crawl is an operator action and needs a login.
     body = request.get_json(silent=True) or {}
-    operator = bool(session.get("authenticated"))
+    operator = is_authenticated()
     force = operator and (request.args.get("force") in ("1", "true", "True") or bool(body.get("force")))
     full = operator and (request.args.get("full") in ("1", "true", "True") or bool(body.get("full")))
 
@@ -106,10 +121,18 @@ def org_track_records_sync(org_id):
             "status": status,
         })
 
-    task_id = _new_track_records_task(org_id_int)
+    # Claim and start in one locked step: a double POST (or a Data-page sync
+    # starting at the same moment) gets the running task back instead.
+    task_id, created = claim_track_records_sync_task(org_id_int)
+    if not created:
+        return jsonify({"task_id": task_id, "org_id": org_id_int, "already_running": True})
     t = threading.Thread(target=_run_track_records_sync_task, args=(task_id, org_id_int, full, force), daemon=True)
     t.start()
     return jsonify({"task_id": task_id, "org_id": org_id_int})
+
+
+# What an anonymous caller (GitLab CI polling its sync) may see of a task.
+ANONYMOUS_TASK_FIELDS = ("status", "phase", "finished_at")
 
 
 def org_track_records_sync_status(org_id, task_id):
@@ -117,9 +140,12 @@ def org_track_records_sync_status(org_id, task_id):
         org_id_int = int(org_id)
     except ValueError:
         return jsonify({"error": "Invalid org_id"}), 400
+    # Only this org's track-records tasks; anything else is "unknown".
     task = _get_track_records_task(org_id_int, task_id)
     if task is None:
         return jsonify({"error": "Unknown task_id"}), 404
+    if not is_authenticated():
+        return jsonify({k: task.get(k) for k in ANONYMOUS_TASK_FIELDS})
     return jsonify(task)
 
 
@@ -134,11 +160,9 @@ def org_track_records_scan_only(org_id):
     except ValueError:
         return jsonify({"error": "Invalid org_id"}), 400
 
-    running_task = _get_running_track_records_task_for_org(org_id_int)
-    if running_task:
-        return jsonify({"task_id": running_task["task_id"], "org_id": org_id_int, "already_running": True})
-
-    task_id = _new_track_records_task(org_id_int)
+    task_id, created = claim_track_records_scan_task(org_id_int)
+    if not created:
+        return jsonify({"task_id": task_id, "org_id": org_id_int, "already_running": True})
     t = threading.Thread(target=_run_track_records_scan_only_task, args=(task_id, org_id_int), daemon=True)
     t.start()
     return jsonify({"task_id": task_id, "org_id": org_id_int})
@@ -193,11 +217,11 @@ def org_track_records_review_apply(org_id):
     if track_records.lap_time_to_seconds(final_record["lapTime"]) is None:
         return redirect(url_for("org_track_records_review", org_id=org_id_int, error=f"'{final_record['lapTime']}' is not a valid lap time (use m:ss.mmm or ss.mmm)."))
 
-    # The library's per-org lock: a scan saving at the same moment can't undo this.
+    # The library's per-org lock: a scan saving at the same moment can't undo
+    # this, and a second submit of the same form finds the candidate gone.
     with track_records.org_lock(p):
-        payload = track_records.load_candidates(p)
-        payload["candidates"] = [c for c in payload.get("candidates", []) if _track_records_candidate_identity(c) != identity]
-        track_records.save_candidates(p, payload)
+        if not _remove_candidate(p, identity):
+            return redirect(url_for("org_track_records_review", org_id=org_id_int, notice="Already handled."))
 
         curated = track_records.load_curated(p)
         curated.setdefault("records", []).append(final_record)
@@ -223,6 +247,9 @@ def org_track_records_review_reject(org_id):
     )
 
     with track_records.org_lock(p):
+        if not _remove_candidate(p, identity):
+            return redirect(url_for("org_track_records_review", org_id=org_id_int, notice="Already handled."))
+
         rejected_payload = track_records.load_rejected(p)
         rejected_payload.setdefault("rejected", []).append({
             "classAbbreviation": identity[0],
@@ -232,10 +259,6 @@ def org_track_records_review_reject(org_id):
             "rejected_at": iso_utc(utc_now()),
         })
         track_records.save_rejected(p, rejected_payload)
-
-        payload = track_records.load_candidates(p)
-        payload["candidates"] = [c for c in payload.get("candidates", []) if _track_records_candidate_identity(c) != identity]
-        track_records.save_candidates(p, payload)
 
     return redirect(url_for("org_track_records_review", org_id=org_id_int, notice=f"Rejected {identity[0]} — {identity[1]} by {identity[2]}."))
 
@@ -430,20 +453,28 @@ def org_track_records_rejected_restore(org_id):
         request.form.get("date"),
     )
 
-    result = track_records.restore_rejected_record(
-        org_id_int, storage, TRACK_RECORDS_ROOT, identity, bulk_parser=get_bulk_parser_for_org(org_id_int)
+    # Unblock it here and leave the rescan to a background task: the library's
+    # restore_rejected_record rescans inside the request while holding the org
+    # lock, which can mean minutes of LLM parsing.
+    p = track_records.paths_for_org(TRACK_RECORDS_ROOT, org_id_int)
+    key = track_records.rejected_key(*identity)
+    with track_records.org_lock(p):
+        rejected_payload = track_records.load_rejected(p)
+        rows = rejected_payload.get("rejected", [])
+        remaining = [
+            r for r in rows
+            if track_records.rejected_key(r.get("classAbbreviation"), r.get("lapTime"), r.get("driverName"), r.get("date")) != key
+        ]
+        if len(remaining) == len(rows):
+            return redirect(url_for("org_track_records_rejected", org_id=org_id_int, error="Record not found (already restored?)."))
+        rejected_payload["rejected"] = remaining
+        track_records.save_rejected(p, rejected_payload)
+
+    _trigger_track_records_rescan(org_id_int)
+    notice = (
+        f"Restored {identity[0]} — {identity[1]} by {identity[2]}. A rescan is running in the background; "
+        "it will be back in the review queue if it still qualifies (see History)."
     )
-    if not result["found"]:
-        return redirect(url_for("org_track_records_rejected", org_id=org_id_int, error="Record not found (already restored?)."))
-
-    base_notice = f"Restored {identity[0]} — {identity[1]} by {identity[2]}."
-    if result.get("rescan_error"):
-        notice = f"{base_notice} Automatic rescan failed ({result['rescan_error']}); it'll reappear on the next scan instead."
-    elif result.get("reappeared"):
-        notice = f"{base_notice} It's back in the review queue."
-    else:
-        notice = f"{base_notice} Rescanned, but it isn't a candidate right now (a curated time may already be faster)."
-
     return redirect(url_for("org_track_records_rejected", org_id=org_id_int, notice=notice))
 
 
@@ -480,7 +511,7 @@ def _read_org_settings(org_id_int):
     from app import data_root
     settings_file = Path(data_root) / "orgs" / str(org_id_int) / "settings.json"
     config_data = read_json_file(settings_file) or {}
-    toggles = config_data.get("notifications", {"enabled": True, "de_duplicate": True})
+    toggles = config_data.get("notifications") or {}
     parsing_data = config_data.get("parsing", {"engine": "regex"})
     stats_data = config_data.get("stats", {"min_laps": 20})
 
@@ -492,10 +523,13 @@ def _read_org_settings(org_id_int):
         "ANTHROPIC_MODEL": _get_setting_info("ANTHROPIC_MODEL", org_id_int, default_fallback=DEFAULT_MODEL),
     }
 
-    notif_data = {
-        "enabled": toggles.get("enabled", True),
-        "de_duplicate": toggles.get("de_duplicate", True),
-    }
+    notif_data = {key: bool(toggles.get(key, default)) for key, default in NOTIFICATION_DEFAULTS.items()}
+    # Say on the page what will actually happen after the next scan.
+    notif_data["saved"] = "notifications" in config_data
+    resend_key, from_email, to_emails = notification_recipients(org_id_int)
+    notif_data["missing"] = [name for name, val in (
+        ("Resend API key", resend_key), ("from address", from_email), ("recipients", to_emails),
+    ) if not val]
     return notif_data, parsing_data, stats_data, env_settings
 
 
@@ -685,7 +719,10 @@ def org_track_records_json(org_id):
     p = track_records.paths_for_org(TRACK_RECORDS_ROOT, org_id_int)
     # A missing file is an error, not an empty list: an empty 200 would blank
     # the consuming site, which falls back to its own copy only on a failure.
-    if not p["curated"].exists() and not p["curated"].with_suffix(".json").exists():
+    # A removed (or never added) org has no feed, even if files linger on disk.
+    if not _is_stored_org(org_id_int) or (
+        not p["curated"].exists() and not p["curated"].with_suffix(".json").exists()
+    ):
         resp = jsonify({"error": "No curated track records for this organization"})
         resp.headers["Access-Control-Allow-Origin"] = "*"
         return resp, 404
@@ -699,65 +736,16 @@ def org_track_records_json(org_id):
 
 
 def org_track_records_notify(org_id):
+    """Send the review-queue email now (login + CSRF). Same helper as the
+    automatic post-scan email, so what it sends is recorded the same way."""
     try:
         org_id_int = int(org_id)
     except ValueError:
         return jsonify({"error": "Invalid org_id"}), 400
-
-    body = request.get_json(silent=True) or {}
-
-    env_secret = os.environ.get("SYNC_SECRET")
-    secret = request.args.get("secret") or body.get("secret")
-    if env_secret and secret != env_secret:
-        return jsonify({"error": "Unauthorized"}), 401
-
-    resend_api_key = body.get("resend_api_key") or get_org_env_var("RESEND_API_KEY", org_id_int)
-    from_email = body.get("from_email") or get_org_env_var("NOTIFICATION_FROM_EMAIL", org_id_int)
-
-    to_emails = body.get("to_emails")
-    if not to_emails:
-        env_to = get_org_env_var("NOTIFICATION_TO_EMAILS", org_id_int)
-        if env_to:
-            to_emails = [email.strip() for email in env_to.split(",") if email.strip()]
-
-    if isinstance(to_emails, str):
-        to_emails = [email.strip() for email in to_emails.split(",") if email.strip()]
-
-    if not resend_api_key:
-        return jsonify({"error": "Missing resend_api_key (neither provided in POST body nor organization config)"}), 400
-    if not from_email:
-        return jsonify({"error": "Missing from_email (neither provided in POST body nor organization config)"}), 400
-    if not to_emails:
-        return jsonify({"error": "Missing to_emails (neither provided in POST body nor organization config)"}), 400
-
-    p = track_records.paths_for_org(TRACK_RECORDS_ROOT, org_id_int)
-
-    try:
-        candidates_data = track_records.load_candidates(p)
-    except Exception as exc:
-        return jsonify({"error": f"Failed to read candidates file: {exc!s}"}), 500
-
-    candidates = candidates_data.get("candidates", [])
-    if not candidates:
-        return jsonify({"skipped": True, "reason": "No pending candidates to notify about"}), 200
-
-    try:
-        resend_response = _send_resend_notification(org_id_int, candidates, resend_api_key, from_email, to_emails)
-        
-        fingerprint_list = sorted([
-            f"{c.get('type')}:{c.get('proposed', {}).get('classAbbreviation')}:{c.get('proposed', {}).get('lapTime')}:{c.get('proposed', {}).get('date')}"
-            for c in candidates
-        ])
-        fingerprint = ",".join(fingerprint_list)
-        # Re-read under the lock: a scan may have rewritten candidates while the email was sent.
-        with track_records.org_lock(p):
-            fresh = track_records.load_candidates(p)
-            fresh["last_notified_fingerprint"] = fingerprint
-            track_records.save_candidates(p, fresh)
-
-        return jsonify({"success": True, "resend_response": resend_response})
-    except Exception as exc:
-        return jsonify({"error": f"Failed to send email via Resend: {exc!s}"}), 500
+    result = notify_review_queue(org_id_int, force=True)
+    if result["status"] == "error":
+        return jsonify(result), 502
+    return jsonify(result)
 
 
 def register_routes(app):

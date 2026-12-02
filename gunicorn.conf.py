@@ -61,3 +61,16 @@ class AccessLogger(Logger):
 
 
 logger_class = AccessLogger
+
+
+def post_worker_init(worker):
+    # Tasks left 'running' by a previous process (restart, crash, a worker
+    # killed on timeout) will never finish; mark them interrupted. This runs
+    # in the worker after the app is loaded and before it serves a request.
+    # It assumes ONE worker (workers = 1 above): with more, a new worker would
+    # mark its siblings' live tasks as failed.
+    from app import sweep_orphaned_tasks
+
+    count = sweep_orphaned_tasks()
+    if count:
+        worker.log.info("Marked %d interrupted background task(s) as failed", count)

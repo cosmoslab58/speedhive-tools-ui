@@ -18,7 +18,7 @@ def _safe_next(next_path):
 
 
 def login():
-    from app import UI_PASSWORD
+    from app import UI_PASSWORD, is_authenticated, start_login_session
     error = None
     if request.method == "POST":
         address = throttle.client_address()
@@ -37,14 +37,12 @@ def login():
             error = "Site password is not configured (set SPEEDHIVE_UI_PASSWORD)."
         elif hmac.compare_digest(request.form.get("password", "").encode(), UI_PASSWORD.encode()):
             throttle.record_success(address)
-            # A fresh session on login, so a cookie planted before it can't ride along.
-            session.clear()
-            session["authenticated"] = True
+            start_login_session()
             return redirect(_safe_next(request.form.get("next")) or url_for("index"))
         else:
             throttle.record_failure(address)
             error = "Incorrect password."
-    if session.get("authenticated"):
+    if is_authenticated():
         return redirect(url_for("index"))
     return render_template("login.html", error=error, next_path=request.args.get("next", ""))
 

@@ -1,7 +1,10 @@
+import hashlib
 import hmac
 import json
 import os
 import secrets
+import time
+from datetime import timedelta
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -109,13 +112,77 @@ def check_csrf():
     return None
 
 
+# A login lasts this long from the moment of login, however busy the session
+# (the check below uses the login time, so the cookie can't slide forever).
+SESSION_LIFETIME = timedelta(days=14)
+
+
+def password_tag() -> str:
+    """HMAC of the current site password, keyed by the secret key. Stored in
+    the session at login: changing the password invalidates every session."""
+    key = (current_app.secret_key or "").encode()
+    return hmac.new(key, (UI_PASSWORD or "").encode(), hashlib.sha256).hexdigest()
+
+
+def start_login_session() -> None:
+    # A fresh session on login, so a cookie planted before it can't ride along.
+    session.clear()
+    session.permanent = True
+    session["authenticated"] = True
+    session["pw"] = password_tag()
+    session["login_at"] = int(time.time())
+
+
+def is_authenticated() -> bool:
+    """A login made with the current password, within SESSION_LIFETIME."""
+    if not session.get("authenticated") or not UI_PASSWORD:
+        return False
+    if not hmac.compare_digest(str(session.get("pw") or ""), password_tag()):
+        return False
+    login_at = session.get("login_at")
+    if not isinstance(login_at, int):
+        return False
+    return 0 <= time.time() - login_at < SESSION_LIFETIME.total_seconds()
+
+
 def require_login():
     if request.endpoint is None or request.endpoint in PUBLIC_ENDPOINTS:
         return None
-    if session.get("authenticated"):
+    if is_authenticated():
         return None
+    if session.get("authenticated"):
+        session.clear()  # stale: password changed or login expired
     next_path = request.path if request.method == "GET" else None
     return redirect(url_for("login", next=next_path))
+
+
+def sweep_orphaned_tasks() -> int:
+    """Mark every 'running'/'stopping' task as interrupted.
+
+    Only correct in the one server process at its startup, when every such
+    row belongs to a daemon thread of a previous process (a restart, a crash)
+    that will never update it again. gunicorn.conf.py calls this from
+    post_worker_init; importing `app` anywhere else (a shell, a script, the
+    tests) must not, or it would mark the live server's tasks as failed.
+    Returns the number of tasks marked.
+    """
+    with storage.connect() as conn:
+        orphaned = conn.execute(
+            "SELECT task_id, payload FROM background_tasks WHERE status IN ('running', 'stopping')"
+        ).fetchall()
+        finished_at = iso_utc(utc_now())
+        for row in orphaned:
+            try:
+                payload = json.loads(row["payload"]) if row["payload"] else {}
+            except Exception:
+                payload = {}
+            payload["error"] = "Interrupted by server restart"
+            conn.execute(
+                "UPDATE background_tasks SET status = 'error', finished_at = ?, payload = ? WHERE task_id = ?",
+                (finished_at, json.dumps(payload, ensure_ascii=False), row["task_id"]),
+            )
+        conn.commit()
+    return len(orphaned)
 
 
 def create_app() -> Flask:
@@ -132,6 +199,10 @@ def create_app() -> Flask:
         # (a few MB today) and curated-record NDJSON, so this leaves plenty of
         # headroom while stopping a client from filling the disk.
         MAX_CONTENT_LENGTH=MAX_UPLOAD_BYTES,
+        # Logins expire SESSION_LIFETIME after login (enforced in
+        # is_authenticated); the cookie is only re-sent when the session changes.
+        PERMANENT_SESSION_LIFETIME=SESSION_LIFETIME,
+        SESSION_REFRESH_EACH_REQUEST=False,
     )
     app.register_error_handler(413, upload_too_large)
     app.jinja_env.globals["csrf_token"] = csrf_token
@@ -183,27 +254,7 @@ def create_app() -> Flask:
         )
         conn.commit()
 
-        # Any task still 'running'/'stopping' at process startup belongs to a
-        # daemon thread from a previous process (a restart, a crash) that no
-        # longer exists and will never update it again -- mark it failed so
-        # the UI doesn't show it as perpetually in-progress and callers can retry.
-        orphaned = conn.execute(
-            "SELECT task_id, payload FROM background_tasks WHERE status IN ('running', 'stopping')"
-        ).fetchall()
-        if orphaned:
-            finished_at = iso_utc(utc_now())
-            for row in orphaned:
-                try:
-                    payload = json.loads(row["payload"]) if row["payload"] else {}
-                except Exception:
-                    payload = {}
-                payload["error"] = "Interrupted by server restart"
-                conn.execute(
-                    "UPDATE background_tasks SET status = 'error', finished_at = ?, payload = ? WHERE task_id = ?",
-                    (finished_at, json.dumps(payload, ensure_ascii=False), row["task_id"]),
-                )
-            conn.commit()
-        
+
     # Configure global request hook
     app.before_request(require_login)
     app.before_request(check_csrf)
@@ -330,13 +381,14 @@ def create_app() -> Flask:
 
         # Keep the session's org sticky: switching orgs via the navbar (or any
         # org-scoped URL) becomes the new default for URLs without an org in them.
-        if session.get("authenticated") and global_org_id:
+        # Only written when it changes, so a page view doesn't re-sign the cookie.
+        if global_org_id and is_authenticated() and session.get("org_id") != str(global_org_id):
             session["org_id"] = str(global_org_id)
 
         return {
             "org_list": org_list,
             "global_org_id": global_org_id,
-            "authenticated": session.get("authenticated", False),
+            "authenticated": is_authenticated(),
             "datetime": datetime,
             "parse_time_value": parse_time_value,
             "format_saved_at_display": format_saved_at_display,

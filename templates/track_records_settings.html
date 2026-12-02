@@ -95,6 +95,16 @@
                             Get an email when a scan finds new record candidates to review.
                         </span>
 
+                        <div class="small mb-3 {% if notif_config.enabled and not notif_config.missing %}text-success{% else %}text-warning{% endif %}">
+                            {% if not notif_config.enabled %}
+                                Off: no emails are sent.
+                            {% elif notif_config.missing %}
+                                On{% if not notif_config.saved %} (the default){% endif %}, but no email can go out until these are set: {{ notif_config.missing|join(', ') }}.
+                            {% else %}
+                                On{% if not notif_config.saved %} (the default){% endif %}: after each scan, an email goes out{% if notif_config.de_duplicate %} when the review queue has a candidate not emailed before{% else %} whenever the review queue is not empty{% endif %}.
+                            {% endif %}
+                        </div>
+
                         <div class="mb-3">
                             <div class="form-check form-switch">
                                 <input class="form-check-input" type="checkbox" role="switch" id="enabled" name="enabled" {% if notif_config.enabled %}checked{% endif %}>
@@ -107,7 +117,7 @@
                                 <input class="form-check-input" type="checkbox" role="switch" id="de_duplicate" name="de_duplicate" {% if notif_config.de_duplicate %}checked{% endif %}>
                                 <label class="form-check-label fw-semibold" for="de_duplicate">Skip repeat emails</label>
                             </div>
-                            <span class="text-muted small">Don't send another email if the review queue hasn't changed since the last one.</span>
+                            <span class="text-muted small">Email only about candidates that were not in an earlier email. Approving or rejecting never triggers an email.</span>
                         </div>
 
                         <hr class="border-secondary opacity-25">

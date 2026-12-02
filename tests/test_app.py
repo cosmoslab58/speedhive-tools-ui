@@ -448,8 +448,9 @@ def test_send_resend_notification_sets_real_user_agent(monkeypatch):
         def __exit__(self, *args):
             return False
 
-    def fake_urlopen(req):
+    def fake_urlopen(req, timeout=None):
         captured["request"] = req
+        captured["timeout"] = timeout
         return FakeResponse()
 
     monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
@@ -466,6 +467,7 @@ def test_send_resend_notification_sets_real_user_agent(monkeypatch):
     user_agent = captured["request"].get_header("User-agent")
     assert user_agent, "must send an explicit User-Agent -- Cloudflare blocks urllib's default"
     assert "python-urllib" not in user_agent.lower()
+    assert captured["timeout"] == 20, "a hung Resend call must not hang the scan thread"
 
 
 def test_select_classes_for_chart_no_selection_falls_back_to_top_8():
@@ -969,3 +971,586 @@ def test_upload_zip_that_expands_past_cap_is_refused(client, monkeypatch):
     )
     assert resp.status_code == 302
     assert "over+the+limit" in resp.headers["Location"]
+
+
+
+# --- helpers for the fixes below ---------------------------------------------
+
+def _paths(org_id):
+    from speedhive.stores.track_records import paths_for_org
+
+    from app.tasks import TRACK_RECORDS_ROOT
+    return paths_for_org(TRACK_RECORDS_ROOT, org_id)
+
+
+def _candidate(cls, lap, driver, date="2026-05-01"):
+    return {
+        "action": "new_record",
+        "proposed": {"classAbbreviation": cls, "lapTime": lap, "driverName": driver, "date": date},
+    }
+
+
+def _save_queue(org_id, candidates):
+    from speedhive.workflows.track_records import curation as track_records
+    track_records.save_candidates(_paths(org_id), {
+        "generated_at": "2026-05-02T00:00:00Z", "org_id": org_id, "candidates": candidates,
+    })
+
+
+def _store_org(org_id, name=None):
+    import app as app_module
+    app_module.storage.save_organization(org_id, {"id": org_id, "name": name or f"Org {org_id}"}, saved_at="2026-01-01T00:00:00Z")
+
+
+def _write_settings(org_id, config):
+    from app import data_root
+    path = Path(data_root) / "orgs" / str(org_id) / "settings.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(config))
+
+
+def _finish_active_tasks(org_id):
+    from app.tasks import _update_task, get_active_tasks_for_org
+    for task in get_active_tasks_for_org(org_id):
+        _update_task(task["task_id"], status="done")
+
+
+def _anon():
+    from app import app
+    return app.test_client()
+
+
+def _wait_task(task_id, timeout=5.0):
+    import time
+
+    from app.tasks import _get_task
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        task = _get_task(task_id)
+        if task and task["status"] not in ("running", "stopping"):
+            return task
+        time.sleep(0.05)
+    return _get_task(task_id)
+
+
+# --- 5: approve/reject twice --------------------------------------------------
+
+def test_approving_twice_adds_one_curated_record(client, monkeypatch):
+    from speedhive.workflows.track_records import curation as track_records
+    monkeypatch.setattr("app.routes.track_records._trigger_track_records_rescan", lambda org_id: None)
+    org_id = 601
+    _save_queue(org_id, [_candidate("FA", "1:01.861", "Jane Doe")])
+    form = {
+        "orig_classAbbreviation": "FA", "orig_lapTime": "1:01.861", "orig_driverName": "Jane Doe", "orig_date": "2026-05-01",
+        "classAbbreviation": "FA", "lapTime": "1:01.861", "driverName": "Jane Doe", "date": "2026-05-01",
+    }
+    first = client.post(f"/org/{org_id}/track-records/review/approve", data=form)
+    second = client.post(f"/org/{org_id}/track-records/review/approve", data=form)
+    assert first.status_code == second.status_code == 302
+    assert "Already+handled" in second.headers["Location"]
+    assert len(track_records.load_curated(_paths(org_id)).get("records", [])) == 1
+
+
+def test_rejecting_twice_adds_one_rejected_entry(client):
+    from speedhive.workflows.track_records import curation as track_records
+    org_id = 602
+    _save_queue(org_id, [_candidate("GT1", "58.100", "Sam Roe")])
+    form = {"orig_classAbbreviation": "GT1", "orig_lapTime": "58.100", "orig_driverName": "Sam Roe", "orig_date": "2026-05-01"}
+    client.post(f"/org/{org_id}/track-records/review/reject", data=form)
+    second = client.post(f"/org/{org_id}/track-records/review/reject", data=form)
+    assert "Already+handled" in second.headers["Location"]
+    assert len(track_records.load_rejected(_paths(org_id)).get("rejected", [])) == 1
+
+
+# --- 1 + 2: notifications -----------------------------------------------------
+
+NOTIFY_OVERRIDES = {
+    "RESEND_API_KEY": "re_test_key",
+    "NOTIFICATION_FROM_EMAIL": "from@domain.com",
+    "NOTIFICATION_TO_EMAILS": "to@domain.com",
+}
+
+
+def test_notify_emails_only_for_identities_not_emailed_before(monkeypatch):
+    from app.notifications import _auto_notify_for_org
+
+    org_id = 603
+    _write_settings(org_id, {"notifications": {"enabled": True, "de_duplicate": True}, "overrides": NOTIFY_OVERRIDES})
+    sent = []
+    monkeypatch.setattr("app.notifications._send_resend_notification",
+                        lambda o, c, *a: sent.append([x["proposed"]["driverName"] for x in c]) or {"id": "x"})
+
+    a = _candidate("FA", "1:01.861", "Driver A")
+    b = _candidate("FA", "1:01.861", "Driver B")  # same class/lap/date, other driver
+    _save_queue(org_id, [a])
+    assert _auto_notify_for_org(org_id)["status"] == "sent"
+    _save_queue(org_id, [a])  # a rescan rewrites the same queue
+    assert _auto_notify_for_org(org_id)["status"] == "skipped"
+    _save_queue(org_id, [a, b])  # a new candidate differing only by driver
+    result = _auto_notify_for_org(org_id)
+    assert result["status"] == "sent" and result["new_candidates"] == 1
+    _save_queue(org_id, [b])  # A approved: no re-send
+    assert _auto_notify_for_org(org_id)["status"] == "skipped"
+    assert sent == [["Driver A"], ["Driver A", "Driver B"]]
+
+
+def test_notify_failure_is_reported_and_retried(monkeypatch):
+    from app.notifications import _auto_notify_for_org
+
+    org_id = 604
+    _write_settings(org_id, {"overrides": NOTIFY_OVERRIDES})
+    _save_queue(org_id, [_candidate("FA", "1:00.000", "Driver C")])
+
+    def boom(*args):
+        raise TimeoutError("timed out")
+
+    monkeypatch.setattr("app.notifications._send_resend_notification", boom)
+    result = _auto_notify_for_org(org_id)
+    assert result["status"] == "error" and "timed out" in result["error"]
+    monkeypatch.setattr("app.notifications._send_resend_notification", lambda *a: {"id": "ok"})
+    assert _auto_notify_for_org(org_id)["status"] == "sent"  # not marked as emailed by the failure
+
+
+def test_missing_settings_file_uses_the_default_and_page_agrees(client, monkeypatch):
+    from app.notifications import _auto_notify_for_org
+
+    org_id = 605
+    for key, val in NOTIFY_OVERRIDES.items():
+        monkeypatch.setenv(key, val)
+    _save_queue(org_id, [_candidate("FA", "1:00.500", "Driver D")])
+    sent = []
+    monkeypatch.setattr("app.notifications._send_resend_notification", lambda *a: sent.append(1) or {"id": "x"})
+    assert _auto_notify_for_org(org_id)["status"] == "sent"
+    assert sent == [1]
+    page = client.get(f"/org/{org_id}/settings").get_data(as_text=True)
+    assert "On (the default)" in page
+
+
+def test_settings_page_says_when_email_cannot_go_out(client, monkeypatch):
+    for key in NOTIFY_OVERRIDES:
+        monkeypatch.delenv(key, raising=False)
+    page = client.get("/org/606/settings").get_data(as_text=True)
+    assert "no email can go out until these are set" in page
+
+
+def test_email_template_gets_no_password(monkeypatch):
+    import urllib.request
+
+    from app.notifications import _send_resend_notification
+    captured = {}
+
+    class Resp:
+        def read(self):
+            return b"{}"
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake_urlopen(req, timeout=None):
+        captured["body"] = req.data.decode()
+        return Resp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    _send_resend_notification(1, [], "k", "f@x", ["t@x"])
+    assert "test-password" not in captured["body"]
+
+
+def test_scan_task_records_the_notify_outcome(monkeypatch):
+    from speedhive.workflows.track_records import curation as track_records
+
+    from app.tasks import (
+        _get_task,
+        _new_track_records_task,
+        _run_track_records_scan_only_task,
+    )
+
+    org_id = 607
+    monkeypatch.setattr(track_records, "run_sync_and_diff", lambda *a, **k: {"candidates_found": 1})
+    monkeypatch.setattr("app.notifications.notify_review_queue",
+                        lambda o, force=False: {"status": "error", "error": "Resend said no"})
+    task_id = _new_track_records_task(org_id)
+    _run_track_records_scan_only_task(task_id, org_id)
+    task = _get_task(task_id)
+    assert task["status"] == "done"
+    assert task["notify"] == {"status": "error", "error": "Resend said no"}
+
+
+def test_notify_route_needs_login_and_ignores_sync_secret(client, monkeypatch):
+    anon_client = _anon()  # a second client, outside the logged-in one's context
+    monkeypatch.setenv("SYNC_SECRET", "s3cret")
+    resp = anon_client.post("/org/608/track-records/notify?secret=s3cret")
+    assert resp.status_code == 302 and "/login" in resp.headers["Location"]
+    resp = client.post("/org/608/track-records/notify")
+    assert resp.status_code == 200
+    assert resp.get_json()["status"] == "skipped"
+
+
+# --- 3: Data-page sync through the library ------------------------------------
+
+class FakeSpeedhive:
+    """Two events of one session each; event 2 fails with an API error."""
+
+    def __init__(self, on_session=None):
+        self.on_session = on_session
+
+    def get_organization(self, org_id):
+        return {"id": org_id, "name": "Fake org"}
+
+    def get_championships(self, org_id):
+        return []
+
+    def iter_events(self, org_id):
+        return iter([
+            {"id": 1, "name": "Event 1", "startDate": "2026-05-01"},
+            {"id": 2, "name": "Event 2", "startDate": "2026-05-08"},
+        ])
+
+    def get_event(self, event_id, include_sessions=True):
+        if event_id == 2:
+            from speedhive.errors import SpeedhiveHTTPError
+            raise SpeedhiveHTTPError(503, b"down", "/events/2")
+        return {"id": event_id}
+
+    def get_sessions(self, event_id):
+        return [{"id": event_id * 10, "name": "Race"}]
+
+    def get_session(self, sid):
+        if self.on_session:
+            self.on_session(sid)
+        return {"id": sid, "name": "Race"}
+
+    def get_results(self, sid):
+        return []
+
+    def get_laps(self, sid):
+        return []
+
+    def get_announcements(self, sid):
+        return []
+
+    def get_lap_chart(self, sid):
+        return []
+
+
+def test_data_sync_uses_library_and_records_failed_events(monkeypatch):
+    import app as app_module
+    from app import tasks
+    from app.tasks import _get_task, _new_task, _run_refresh_task
+
+    calls = []
+    monkeypatch.setattr(app_module, "client", FakeSpeedhive())
+    monkeypatch.setattr(tasks, "_trigger_track_records_rescan", lambda o: calls.append("rescan"))
+    monkeypatch.setattr(tasks, "trigger_stats_recalc", lambda o, scope="primary": calls.append("recalc"))
+
+    org_id = 610
+    task_id = _new_task(org_id, "incremental")
+    _run_refresh_task(task_id, org_id, "incremental", 0)
+    task = _get_task(task_id)
+    assert task["status"] == "done"
+    assert "2" in task["summary"]["failed_event_ids"]
+    assert task["summary"]["refreshed_sessions"] == 1
+    assert "failed" in task["warning"]
+    assert "cached_session_ids" not in task["summary"]
+    assert calls == ["rescan", "recalc"]
+
+
+def test_data_sync_stop_request_stops_the_library_run(monkeypatch):
+    import app as app_module
+    from app import tasks
+    from app.tasks import _get_task, _new_task, _run_refresh_task, _update_task
+
+    org_id = 611
+    task_id = _new_task(org_id, "full")
+    monkeypatch.setattr(app_module, "client", FakeSpeedhive(on_session=lambda sid: _update_task(task_id, status="stopping")))
+    monkeypatch.setattr(tasks, "_trigger_track_records_rescan", lambda o: None)
+    monkeypatch.setattr(tasks, "trigger_stats_recalc", lambda o, scope="primary": None)
+    _run_refresh_task(task_id, org_id, "full", 0)
+    task = _get_task(task_id)
+    assert task["status"] == "stopped"
+    assert task["summary"]["stopped"] is True
+    assert task["summary"]["pruned"] is False
+
+
+def test_empty_max_org_events_env_uses_default(tmp_path):
+    import subprocess
+    env = dict(os.environ)
+    env.update({
+        "SPEEDHIVE_MAX_ORG_EVENTS": "",
+        "SPEEDHIVE_DATA_DIR": str(tmp_path),
+        "SPEEDHIVE_DB_PATH": str(tmp_path / "x.db"),
+        "FLASK_SECRET_KEY": "k",
+    })
+    out = subprocess.run(
+        [sys.executable, "-c", "import app.tasks as t; print(t.MAX_ORG_EVENTS)"],
+        cwd=str(Path(__file__).resolve().parent.parent), env=env, capture_output=True, text=True, check=False,
+    )
+    assert out.returncode == 0, out.stderr
+    assert out.stdout.strip() == "150"
+
+
+# --- 4: one sync per org --------------------------------------------------------
+
+def test_concurrent_sync_claims_start_one_task():
+    import threading
+
+    from app.tasks import claim_refresh_task
+
+    org_id = 620
+    barrier = threading.Barrier(12)
+    results = []
+
+    def go():
+        barrier.wait()
+        results.append(claim_refresh_task(org_id, "incremental"))
+
+    threads = [threading.Thread(target=go) for _ in range(12)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    try:
+        assert sum(1 for _, created in results if created) == 1
+        assert len({task_id for task_id, _ in results}) == 1
+    finally:
+        _finish_active_tasks(org_id)
+
+
+def test_double_post_starts_one_data_sync(client, monkeypatch):
+    import threading
+    release = threading.Event()
+    monkeypatch.setattr("app.routes.organizations._run_refresh_task", lambda *a: release.wait(5))
+    org_id = 621
+    try:
+        first = client.post(f"/org/{org_id}/refresh/start", json={"mode": "incremental"}).get_json()
+        second = client.post(f"/org/{org_id}/refresh/start", json={"mode": "incremental"}).get_json()
+        assert second["already_running"] is True and second["task_id"] == first["task_id"]
+    finally:
+        release.set()
+        _finish_active_tasks(org_id)
+
+
+def test_ci_sync_and_data_sync_never_overlap(anon_client, monkeypatch):
+    from speedhive.workflows.track_records import curation as track_records
+
+    from app.tasks import claim_refresh_task, claim_track_records_sync_task
+
+    org_id = 622
+    _store_org(org_id)
+    monkeypatch.setattr(track_records, "get_cache_status", lambda *a, **k: {"needs_sync": True})
+    refresh_id, created = claim_refresh_task(org_id, "incremental")
+    assert created
+    try:
+        resp = anon_client.post(f"/org/{org_id}/track-records/update").get_json()
+        assert resp["already_running"] is True and resp["task_id"] == refresh_id
+    finally:
+        _finish_active_tasks(org_id)
+    ci_id, created = claim_track_records_sync_task(org_id)
+    assert created
+    try:
+        task_id, created = claim_refresh_task(org_id, "full")
+        assert not created and task_id == ci_id
+    finally:
+        _finish_active_tasks(org_id)
+
+
+def test_stats_rerun_requested_before_finish_is_not_lost(monkeypatch):
+    from app import tasks
+    from app.tasks import _new_recalc_stats_task, _run_recalc_stats_task
+
+    org_id = 623
+    monkeypatch.setattr("app.routes.stats._recalc_all_stats_for_org", lambda *a, **k: (0, [], 0))
+    follow_ups = []
+    real_trigger = tasks.trigger_stats_recalc
+    running = _new_recalc_stats_task(org_id)
+    assert real_trigger(org_id, scope="all") is None  # flagged on the running task
+    monkeypatch.setattr(tasks, "trigger_stats_recalc", lambda o, scope="primary": follow_ups.append(scope))
+    _run_recalc_stats_task(running, org_id)
+    assert follow_ups == ["all"]
+    # After it finished, a trigger starts a fresh task instead of flagging a finished one.
+    fresh = real_trigger(org_id)
+    assert fresh is not None and fresh != running
+    _wait_task(fresh)
+
+
+# --- 6: removing an org -------------------------------------------------------------
+
+def test_removing_an_org_deletes_its_files_and_feed(client):
+    anon_client = _anon()  # a second client, outside the logged-in one's context
+    from speedhive.workflows.track_records import curation as track_records
+
+    from app.tasks import TRACK_RECORDS_ROOT
+    org_id = 630
+    _store_org(org_id)
+    _write_settings(org_id, {"overrides": {"RESEND_API_KEY": "re_secret"}})
+    track_records.save_curated(_paths(org_id), {"date": "2026-01-01", "records": [{"classAbbreviation": "FA", "lapTime": "1:00.000"}]})
+    assert anon_client.get(f"/org/{org_id}/track-records.json").status_code == 200
+
+    page = client.get(f"/org/{org_id}/operations").get_data(as_text=True)
+    assert "delete curated records" in page.lower()
+    resp = client.post(f"/org/{org_id}/clear-cache")
+    assert resp.status_code == 302 and "notice=" in resp.headers["Location"]
+    assert not (TRACK_RECORDS_ROOT / str(org_id)).exists()
+    assert anon_client.get(f"/org/{org_id}/track-records.json").status_code == 404
+
+
+def test_feed_is_404_for_an_org_that_is_not_stored(anon_client):
+    from speedhive.workflows.track_records import curation as track_records
+    org_id = 631  # files on disk, but the org is not in the store
+    track_records.save_curated(_paths(org_id), {"date": "2026-01-01", "records": []})
+    assert anon_client.get(f"/org/{org_id}/track-records/curated.json").status_code == 404
+
+
+def test_removing_an_org_waits_for_and_refuses_while_tasks_run(client, monkeypatch):
+    from app.routes import organizations
+    from app.tasks import (
+        TRACK_RECORDS_ROOT,
+        _get_task,
+        _new_task,
+        _new_track_records_task,
+    )
+
+    org_id = 632
+    _store_org(org_id)
+    _write_settings(org_id, {})
+    monkeypatch.setattr(organizations, "REMOVE_WAIT_SECONDS", 0.3)
+    refresh_id = _new_task(org_id, "incremental")
+    _new_track_records_task(org_id)
+    try:
+        resp = client.post(f"/org/{org_id}/clear-cache")
+        assert resp.status_code == 302 and "error=" in resp.headers["Location"]
+        assert (TRACK_RECORDS_ROOT / str(org_id)).exists()
+        assert _get_task(refresh_id)["status"] == "stopping"  # asked to stop
+    finally:
+        _finish_active_tasks(org_id)
+
+
+# --- 7: restore runs the rescan in the background ------------------------------------
+
+def test_restore_unblocks_and_rescans_in_background(client, monkeypatch):
+    from speedhive.workflows.track_records import curation as track_records
+
+    org_id = 640
+    triggered = []
+    monkeypatch.setattr("app.routes.track_records._trigger_track_records_rescan", triggered.append)
+
+    def no_inline_scan(*a, **k):
+        raise AssertionError("restore must not scan inside the request")
+
+    monkeypatch.setattr(track_records, "restore_rejected_record", no_inline_scan)
+    monkeypatch.setattr(track_records, "run_sync_and_diff", no_inline_scan)
+    track_records.save_rejected(_paths(org_id), {"rejected": [
+        {"classAbbreviation": "FA", "lapTime": "1:00.000", "driverName": "Kim", "date": "2026-05-01"},
+    ]})
+    form = {"classAbbreviation": "FA", "lapTime": "1:00.000", "driverName": "Kim", "date": "2026-05-01"}
+    resp = client.post(f"/org/{org_id}/track-records/rejected/restore", data=form)
+    assert resp.status_code == 302 and "background" in resp.headers["Location"]
+    assert triggered == [org_id]
+    assert track_records.load_rejected(_paths(org_id))["rejected"] == []
+    again = client.post(f"/org/{org_id}/track-records/rejected/restore", data=form)
+    assert "error=" in again.headers["Location"]
+
+
+def test_rescan_requested_while_one_runs_is_queued(monkeypatch):
+    from app import tasks
+    from app.tasks import (
+        _get_task,
+        _new_track_records_task,
+        _trigger_track_records_rescan,
+    )
+
+    org_id = 641
+    running = _new_track_records_task(org_id)
+    assert _trigger_track_records_rescan(org_id) is None
+    assert _get_task(running)["rerun_requested"] is True
+    started = []
+    monkeypatch.setattr(tasks, "_trigger_track_records_rescan", started.append)
+    tasks._after_track_records_task(running, org_id, status="done")
+    assert started == [org_id]
+
+
+# --- 8: public task status ------------------------------------------------------------
+
+def test_public_task_status_is_scoped_and_redacted(client):
+    anon_client = _anon()  # a second client, outside the logged-in one's context
+    from app.tasks import _new_task, _new_track_records_task, _update_task
+
+    org_id = 650
+    _store_org(org_id)
+    task_id = _new_track_records_task(org_id)
+    _update_task(task_id, status="done", phase="Done", result={"candidates_found": 3}, notify={"status": "sent"})
+    anon = anon_client.get(f"/org/{org_id}/track-records/update/{task_id}").get_json()
+    assert set(anon) == {"status", "phase", "finished_at"}
+    assert anon["status"] == "done"
+    # Another org's path, or a task of another type: unknown.
+    assert anon_client.get(f"/org/651/track-records/update/{task_id}").status_code == 404
+    refresh_id = _new_task(org_id, "incremental")
+    _update_task(refresh_id, status="done")
+    assert anon_client.get(f"/org/{org_id}/track-records/update/{refresh_id}").status_code == 404
+    full = client.get(f"/org/{org_id}/track-records/update/{task_id}").get_json()
+    assert full["result"] == {"candidates_found": 3}
+
+
+# --- 9: sessions ------------------------------------------------------------------------
+
+def test_session_invalid_after_password_change(client, monkeypatch):
+    import app as app_module
+    assert client.get("/organizations/add").status_code == 200
+    monkeypatch.setattr(app_module, "UI_PASSWORD", "a-new-password")
+    resp = client.get("/organizations/add")
+    assert resp.status_code == 302 and "/login" in resp.headers["Location"]
+
+
+def test_session_expires_after_lifetime_even_when_active(client):
+    import time
+
+    import app as app_module
+    with client.session_transaction() as sess:
+        sess["login_at"] = int(time.time() - app_module.SESSION_LIFETIME.total_seconds() - 1)
+    resp = client.get("/organizations/add")
+    assert resp.status_code == 302 and "/login" in resp.headers["Location"]
+
+
+def test_page_views_do_not_resign_the_cookie(client):
+    client.get("/organizations/add")  # may set the CSRF token once
+    resp = client.get("/organizations/add")
+    assert resp.status_code == 200
+    assert "Set-Cookie" not in resp.headers
+
+
+def test_login_cookie_is_permanent_with_explicit_lifetime(anon_client):
+    from app import UI_PASSWORD, app
+    assert app.config["PERMANENT_SESSION_LIFETIME"].days == 14
+    assert app.config["SESSION_REFRESH_EACH_REQUEST"] is False
+    resp = anon_client.post("/login", data={"password": UI_PASSWORD})
+    assert "Expires=" in resp.headers["Set-Cookie"]
+    anon_client.post("/logout")
+
+
+# --- 10: orphan sweep only in the server ------------------------------------------------
+
+def test_creating_the_app_does_not_sweep_live_tasks():
+    from app import create_app, sweep_orphaned_tasks
+    from app.tasks import _get_task, _new_task
+
+    task_id = _new_task(660, "incremental")
+    create_app()  # what importing `app` from another process does
+    assert _get_task(task_id)["status"] == "running"
+    assert sweep_orphaned_tasks() >= 1
+    task = _get_task(task_id)
+    assert task["status"] == "error" and task["error"] == "Interrupted by server restart"
+
+
+def test_gunicorn_config_sweeps_in_post_worker_init(monkeypatch):
+    import importlib.util
+
+    root = Path(__file__).resolve().parent.parent
+    spec = importlib.util.spec_from_file_location("gunicorn_conf", root / "gunicorn.conf.py")
+    conf = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(conf)
+    called = []
+    monkeypatch.setattr("app.sweep_orphaned_tasks", lambda: called.append(1) or 0)
+    conf.post_worker_init(object())
+    assert called == [1]

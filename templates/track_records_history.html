@@ -59,6 +59,11 @@
                                         Found {{ t.result.candidates_found | default(0) }} candidate(s)
                                         ({{ t.result.new_record_candidates | default(0) }} new records, {{ t.result.unmapped_candidates | default(0) }} couldn't be matched to a class)
                                     </span>
+                                    {% if t.notify %}
+                                        <br><span class="small {% if t.notify.status == 'error' %}text-danger{% elif t.notify.status == 'sent' %}text-success{% else %}text-muted{% endif %}">
+                                            Email: {% if t.notify.status == 'sent' %}sent ({{ t.notify.new_candidates }} new){% elif t.notify.status == 'error' %}failed: {{ t.notify.error }}{% else %}not sent: {{ t.notify.reason }}{% endif %}
+                                        </span>
+                                    {% endif %}
                                 {% elif t.status == 'error' %}
                                     <span class="text-danger small" style="max-width: 400px; display: inline-block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="{{ t.error }}">
                                         The scan didn't finish &mdash; open Details for the full error.
