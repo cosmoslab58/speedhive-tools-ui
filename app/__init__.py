@@ -14,6 +14,29 @@ from app.utils import iso_utc, utc_now
 
 load_dotenv()
 
+# Secrets may arrive as mounted files (the deploy mounts one file per secret
+# and sets NAME_FILE to its path) instead of plain env vars. The file wins and
+# is copied into os.environ, so the app and the speedhive library, which both
+# read os.environ, need no other change. Plain env vars still work locally.
+SECRET_ENV_VARS = (
+    "SPEEDHIVE_UI_PASSWORD",
+    "FLASK_SECRET_KEY",
+    "ANTHROPIC_API_KEY",
+    "RESEND_API_KEY",
+    "SYNC_SECRET",
+    "GOTIFY_APP_TOKEN",
+)
+
+
+def load_secret_files(environ=os.environ):
+    for name in SECRET_ENV_VARS:
+        path = environ.get(f"{name}_FILE")
+        if path:
+            environ[name] = Path(path).read_text(encoding="utf-8").strip()
+
+
+load_secret_files()
+
 # Shared globals
 client = SpeedhiveClient.create()
 storage = None
@@ -33,6 +56,7 @@ DUMPS_ROOT = data_root / "saved_dumps"
 
 PUBLIC_ENDPOINTS = {
     "login",
+    "healthz",
     "static",
     "org_track_records_json",
     "org_track_records_status",
@@ -198,6 +222,21 @@ def create_app() -> Flask:
     reg_sessions(app)
     reg_track_records(app)
     reg_stats(app)
+
+    @app.route("/healthz")
+    def healthz():
+        """Liveness for the container healthcheck: the storage DB opens and
+        answers a trivial query. Public, sets no cookie, not access-logged."""
+        import sqlite3
+        try:
+            conn = sqlite3.connect(f"file:{DB_PATH}?mode=ro", uri=True, timeout=2)
+            try:
+                conn.execute("SELECT count(*) FROM sqlite_master").fetchone()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return {"ok": False}, 503
+        return {"ok": True}
 
     @app.context_processor
     def inject_global_data():
