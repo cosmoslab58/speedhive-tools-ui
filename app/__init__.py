@@ -190,6 +190,50 @@ def sweep_orphaned_tasks() -> int:
     return len(orphaned)
 
 
+
+def _id_in_path(name: str) -> str | None:
+    """The <name> view arg, or the first all-digit path segment of a /<kind>/ URL."""
+    ident = request.view_args.get(name) if request.view_args else None
+    kind = "/" + name.removesuffix("_id") + "/"
+    if not ident and kind in request.path:
+        ident = next((p for p in request.path.split("/") if p.isdigit()), None)
+    return ident
+
+
+def _org_from_url(storage) -> str | None:
+    """The org of the session, event or championship the URL names (backend review L2, 2026-12-03:
+    one helper instead of three copies, and a failed lookup is logged, not swallowed)."""
+    lookups = (("session_id", "SELECT org_id FROM sessions WHERE session_id = ?"),
+               ("event_id", "SELECT org_id FROM events WHERE event_id = ?"))
+    for name, sql in lookups:
+        ident = _id_in_path(name)
+        if not ident:
+            continue
+        try:
+            with storage.connect() as conn:
+                row = conn.execute(sql, (int(ident),)).fetchone()
+            if row and row[0]:
+                return str(row[0])
+        except Exception:
+            current_app.logger.debug("org lookup by %s %s failed", name, ident, exc_info=True)
+    champ = _id_in_path("championship_id")
+    if champ:
+        try:
+            with storage.connect() as conn:
+                rows = conn.execute("SELECT org_id, payload FROM org_championships").fetchall()
+        except Exception:
+            current_app.logger.debug("org lookup by championship %s failed", champ, exc_info=True)
+            return None
+        for org_id, payload in rows:
+            try:
+                champs = json.loads(payload)
+            except (TypeError, ValueError):
+                continue
+            if isinstance(champs, list) and any(str(c.get("id")) == str(champ) for c in champs if isinstance(c, dict)):
+                return str(org_id)
+    return None
+
+
 def create_app() -> Flask:
     global storage, UI_PASSWORD
     app = Flask(__name__, template_folder="../templates", static_folder="../static")
@@ -311,70 +355,9 @@ def create_app() -> Flask:
             if len(parts) > 2 and parts[2].isdigit():
                 global_org_id = parts[2]
                 
-        # Resolve from session_id
+        # Resolve from a session, event or championship id in the URL (one helper, was three copies)
         if not global_org_id:
-            session_id = request.view_args.get("session_id") if request.view_args else None
-            if not session_id and "/session/" in request.path:
-                parts = request.path.split("/")
-                for p in parts:
-                    if p.isdigit():
-                        session_id = p
-                        break
-            if session_id:
-                try:
-                    with storage.connect() as conn:
-                        row = conn.execute("SELECT org_id FROM sessions WHERE session_id = ?", (int(session_id),)).fetchone()
-                        if row and row[0]:
-                            global_org_id = str(row[0])
-                except Exception:
-                    pass
-
-        # Resolve from event_id
-        if not global_org_id:
-            event_id = request.view_args.get("event_id") if request.view_args else None
-            if not event_id and "/event/" in request.path:
-                parts = request.path.split("/")
-                for p in parts:
-                    if p.isdigit():
-                        event_id = p
-                        break
-            if event_id:
-                try:
-                    with storage.connect() as conn:
-                        row = conn.execute("SELECT org_id FROM events WHERE event_id = ?", (int(event_id),)).fetchone()
-                        if row and row[0]:
-                            global_org_id = str(row[0])
-                except Exception:
-                    pass
-
-        # Resolve from championship_id
-        if not global_org_id:
-            championship_id = request.view_args.get("championship_id") if request.view_args else None
-            if not championship_id and "/championship/" in request.path:
-                parts = request.path.split("/")
-                for p in parts:
-                    if p.isdigit():
-                        championship_id = p
-                        break
-            if championship_id:
-                try:
-                    import json
-                    with storage.connect() as conn:
-                        cursor = conn.execute("SELECT org_id, payload FROM org_championships")
-                        for org_id_val, payload_str in cursor.fetchall():
-                            try:
-                                champs = json.loads(payload_str)
-                                if isinstance(champs, list):
-                                    for ch in champs:
-                                        if str(ch.get("id")) == str(championship_id):
-                                            global_org_id = str(org_id_val)
-                                            break
-                            except Exception:
-                                pass
-                            if global_org_id:
-                                break
-                except Exception:
-                    pass
+            global_org_id = _org_from_url(storage)
 
         # Fall back to the org chosen at login (or last explicitly visited)
         if not global_org_id:
