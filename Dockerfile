@@ -8,12 +8,14 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # Third-party dependencies first, in their own layer: a speedhive-tools bump
 # below does not reinstall them.
-COPY requirements-deps.txt .
-RUN pip install --no-cache-dir -r requirements-deps.txt
+# Exactly the hashed lock (requirements.lock: requirements-deps.txt + speedhive-tools[llm]; patch-watch
+# re-locks nightly), then the library itself without dependencies (back-end review M3).
+COPY requirements.lock .
+RUN pip install --no-cache-dir --require-hashes --no-deps -r requirements.lock
 
 # The speedhive library (git submodule), then the app.
 COPY speedhive-tools ./speedhive-tools
-RUN pip install --no-cache-dir "./speedhive-tools[llm]"
+RUN pip install --no-cache-dir --no-deps ./speedhive-tools
 
 COPY . .
 

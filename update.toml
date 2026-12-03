@@ -1,0 +1,10 @@
+# How patch-watch updates speedhive-tools-ui (~/projects/patch-watch, patchwatch/update.py).
+name = "speedhive-tools-ui"
+schedule = "daily"
+test = 'venv/bin/pip install -q -r <(grep -vE "^-e |@ file:|^speedhive" "$FREEZE") && venv/bin/pytest -q'
+deploy = "just deploy-local"
+
+[image]
+name = "speedhive-tools-ui"
+lock = "requirements.lock"
+lock_cmd = "just lock"
