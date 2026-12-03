@@ -33,7 +33,7 @@ deploy:
 # Build speedhive-tools-ui:local and redeploy the Portainer stack (portainer-stack.yml), rolling
 # back to :previous unless healthy in 90 s. Run on the deploy host (CI's deploy job calls this).
 deploy-local:
-    ~/projects/apps/shared/ops/portainer-deploy.sh speedhive-tools-ui {{justfile_directory()}}/portainer-stack.yml speedhive-tools-ui {{justfile_directory()}} {{justfile_directory()}}/Dockerfile speedhive-tools-ui
+    ~/.local/opt/apps/current/shared/ops/portainer-deploy.sh speedhive-tools-ui {{justfile_directory()}}/portainer-stack.yml speedhive-tools-ui {{justfile_directory()}} {{justfile_directory()}}/Dockerfile speedhive-tools-ui
 
 logs:
     docker logs -f --tail=50 speedhive-tools-ui
