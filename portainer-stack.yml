@@ -41,7 +41,7 @@ services:
     ports:
       - "8854:8854"
     volumes:
-      - /home/nathan/projects/speedhive-tools-ui/data:/app/data
+      - /home/nathan/data/speedhive-tools-ui:/app/data   # live data lives outside the laptop-synced ~/projects (architecture review 2026-12-03)
       - /home/nathan/.secrets/speedhive-tools-ui/ui_password:/run/secrets/ui_password:ro
       - /home/nathan/.secrets/speedhive-tools-ui/flask_secret_key:/run/secrets/flask_secret_key:ro
       - /home/nathan/.secrets/speedhive-tools-ui/anthropic_api_key:/run/secrets/anthropic_api_key:ro
