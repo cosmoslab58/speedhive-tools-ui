@@ -33,6 +33,27 @@ jobs:
       - name: Run tests
         run: just test
 
+  # Dependabot's pull requests (.github/dependabot.yml, nightly) merge themselves once the tests pass,
+  # then this workflow is dispatched on main (a merge made with GITHUB_TOKEN starts no push run), which
+  # deploys below. GitHub-hosted: nothing from a pull request reaches bodhi.
+  automerge:
+    needs: [test]
+    if: github.event_name == 'pull_request' && github.event.pull_request.user.login == 'dependabot[bot]' && github.repository == 'cosmoslab58/speedhive-tools-ui'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    steps:
+      - name: Merge the tested head, then test and deploy main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.html_url }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          gh pr merge "$PR" --squash --delete-branch --match-head-commit "$HEAD_SHA"
+          gh workflow run tests.yml --repo "$GITHUB_REPOSITORY" --ref main
+
   # bodhi only (speedhive.cosmoslab.dev): a passing push or manual run on main redeploys the
   # Portainer stack `speedhive-tools-ui` from the host checkout. A pull request never reaches
   # the self-hosted runner.

@@ -1,4 +1,4 @@
-FROM python:3.12-slim
+FROM python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016
 
 WORKDIR /app
 
@@ -8,10 +8,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # Third-party dependencies first, in their own layer: a speedhive-tools bump
 # below does not reinstall them.
-# Exactly the hashed lock (requirements.lock: requirements-deps.txt + speedhive-tools[llm]; patch-watch
-# re-locks nightly), then the library itself without dependencies (back-end review M3).
-COPY requirements.lock .
-RUN pip install --no-cache-dir --require-hashes --no-deps -r requirements.lock
+# Exactly the hashed lock (requirements.txt, compiled from requirements.in; Dependabot bumps it
+# nightly), then the library itself without dependencies (back-end review M3).
+COPY requirements.txt .
+RUN pip install --no-cache-dir --require-hashes --no-deps -r requirements.txt
 
 # The speedhive library (git submodule), then the app.
 COPY speedhive-tools ./speedhive-tools

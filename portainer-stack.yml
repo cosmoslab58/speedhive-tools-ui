@@ -22,7 +22,7 @@ services:
     restart: unless-stopped
     labels:
       - com.centurylinklabs.watchtower.enable=false   # locally built; deploy = just deploy-local
-      - cosmoslab.repo=/home/nathan/projects/speedhive-tools-ui   # patch-watch rebuild-stale runs its deploy-local
+      - cosmoslab.repo=/home/nathan/projects/speedhive-tools-ui   # the repo this stack is built from
     logging:
       driver: journald
       options:

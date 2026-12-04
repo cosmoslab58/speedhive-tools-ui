@@ -7,7 +7,7 @@ on:
     workflows: ["Tests & Linting"]
     types: [completed]
     branches: [main]
-  # Manual and nightly rebuilds (patch-watch rebuild-stale dispatches this when the base image moves)
+  # Manual rebuilds
   workflow_dispatch:
 
 jobs:
@@ -26,7 +26,7 @@ jobs:
         with:
           # the commit the tests ran on (workflow_run otherwise checks out the default branch head)
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
-          # requirements.txt installs ./speedhive-tools, which is a git
+          # the Dockerfile installs ./speedhive-tools, which is a git
           # submodule -- without this the directory checks out empty and
           # the pip install inside the Dockerfile fails.
           submodules: recursive

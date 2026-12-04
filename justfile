@@ -7,13 +7,13 @@ install:
     # turned into 312 errors in untouched code. lint rule selection is
     # now explicit in .ruff.toml too, so a bump is a deliberate act.
     ./venv/bin/pip install 'ruff==0.16.0' 'pytest==9.1.1'
-    ./venv/bin/pip install -q --require-hashes --no-deps -r requirements.lock   # exactly the image's packages
+    ./venv/bin/pip install -q --require-hashes --no-deps -r requirements.txt   # exactly the image's packages
     ./venv/bin/pip install -q --no-deps -e ./speedhive-tools
 
-# The hashed lockfile the image installs: the newest versions requirements-deps.txt and
-# speedhive-tools[llm] allow. patch-watch re-locks, tests and deploys nightly (update.toml).
+# The hashed lockfile the image installs (requirements.txt): the newest versions requirements.in
+# allows. Dependabot bumps it nightly in this same format.
 lock:
-    uv pip compile requirements-deps.txt speedhive-tools/pyproject.toml --extra llm --upgrade --generate-hashes --python-version 3.12 --python-platform x86_64-unknown-linux-gnu --custom-compile-command "just lock" -o requirements.lock -q
+    uv pip compile requirements.in --upgrade --generate-hashes --python-version 3.12 --python-platform x86_64-unknown-linux-gnu -o requirements.txt -q
 
 # Run the test suite
 test:
