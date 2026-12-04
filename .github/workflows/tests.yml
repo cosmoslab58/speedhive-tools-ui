@@ -85,4 +85,6 @@ jobs:
           if [ -n "$(git status --porcelain)" ]; then git status --short; echo "uncommitted or untracked files in the host checkout"; exit 1; fi
 
       - name: Build and redeploy the Portainer stack (rolls back unless healthy)
-        run: just --justfile "$HOME/projects/speedhive-tools-ui/justfile" deploy-local
+        run: |
+          if [ "$(git -C $HOME/projects/speedhive-tools-ui rev-parse HEAD)" != "$GITHUB_SHA" ]; then echo "main moved on to $(git -C $HOME/projects/speedhive-tools-ui rev-parse --short HEAD); its own run deploys it"; exit 0; fi
+          just --justfile "$HOME/projects/speedhive-tools-ui/justfile" deploy-local
