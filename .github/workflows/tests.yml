@@ -33,6 +33,10 @@ jobs:
       - name: Run tests
         run: just test
 
+      - name: The image builds (base image and lock together)
+        if: github.event_name == 'pull_request'
+        run: docker build -q -t speedhive-tools-ui:pr .
+
   # Dependabot's pull requests (.github/dependabot.yml, nightly) merge themselves once the tests pass,
   # then this workflow is dispatched on main (a merge made with GITHUB_TOKEN starts no push run), which
   # deploys below. GitHub-hosted: nothing from a pull request reaches bodhi.
