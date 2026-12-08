@@ -28,6 +28,7 @@ services:
       options:
         tag: "{{.Name}}"
     environment:
+      - TZ=America/Detroit   # "saved at" times on the page are shown in local time
       - SPEEDHIVE_DATA_DIR=/app/data
       - SPEEDHIVE_MAX_ORG_EVENTS=500   # sync event cap (the app default is 150)
       # Caddy on edge, the public front door. The login throttle and the access log trust its
