@@ -30,12 +30,16 @@ SECRET_ENV_VARS = (
     "GOTIFY_APP_TOKEN",
 )
 
+OPTIONAL_SECRETS = ("ANTHROPIC_API_KEY", "RESEND_API_KEY", "GOTIFY_APP_TOKEN")   # not SYNC_SECRET: without it the endpoint is open
+
 
 def load_secret_files(environ=os.environ):
     for name in SECRET_ENV_VARS:
         path = environ.get(f"{name}_FILE")
         if path:
             value = Path(path).read_text(encoding="utf-8").strip()
+            if not value and name in OPTIONAL_SECRETS:
+                continue   # an empty file means "not used" (README, Deployment)
             if not value:
                 # An empty mounted file would pass the "is it set" checks and
                 # /healthz, then break every login (Flask refuses an empty key).

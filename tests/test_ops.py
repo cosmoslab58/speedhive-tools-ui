@@ -93,3 +93,11 @@ def test_access_log_skips_healthz(monkeypatch):
     assert called == []
     logger.access(None, SimpleNamespace(path="/"), {}, None)
     assert called == [1]
+
+
+def test_an_empty_optional_secret_file_means_unused(tmp_path):
+    from app import load_secret_files
+    (tmp_path / "k").write_text("")
+    env = {"ANTHROPIC_API_KEY_FILE": str(tmp_path / "k")}
+    load_secret_files(env)
+    assert "ANTHROPIC_API_KEY" not in env
